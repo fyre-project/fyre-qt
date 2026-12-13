@@ -205,6 +205,9 @@ struct ParsedVssStylesheet {
     QVector<VssRule> rules;
     QVector<VssFontFaceRule> fontFaces;
     QVector<Diagnostic> diagnostics;
+    QVector<VssStylesheetInput> rawInputs;
+    QHash<QString, VssFetchedStylesheet> fetchedRegistry;
+    QVector<Diagnostic> filterDiagnostics;
 };
 
 class LocalVssParser {

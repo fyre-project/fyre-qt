@@ -1,8 +1,10 @@
 #include "fyre/bridge/vml_parser.h"
 
+#include "crane_wire_codec.h"
+
 #include <QRegularExpression>
-#include <QXmlStreamReader>
-#include <QXmlStreamWriter>
+
+#include <algorithm>
 
 namespace fyre::bridge {
 
@@ -15,526 +17,337 @@ bool startsWithCaseInsensitive(QStringView haystack, qsizetype offset, QLatin1St
     return haystack.mid(offset, needle.size()).compare(needle, Qt::CaseInsensitive) == 0;
 }
 
-bool isWhitespaceOnly(QStringView text) {
-    for (QChar ch : text) {
-        if (!ch.isSpace()) {
-            return false;
+std::optional<QString> wireAttr(const detail::WireSubtreeNode& node, QLatin1StringView name) {
+    for (const auto& kv : node.attributes) {
+        if (kv.key == name) {
+            return kv.value;
         }
     }
-    return true;
+    return std::nullopt;
 }
 
-struct SanitizedPrologResult {
-    bool ok = false;
-    QString sanitizedXml;
-    QString doctype;
-    QVector<Diagnostic> diagnostics;
-};
-
-SanitizedPrologResult scanAndSanitizeProlog(QStringView rawInput) {
-    SanitizedPrologResult result;
-    QString source = rawInput.toString();
-
-    if (!source.isEmpty() && source.front() == QChar(0xFEFF)) {
-        source.remove(0, 1);
+QString collectDirectText(const detail::WireSubtreeNode& node) {
+    QString out;
+    for (const auto& child : node.children) {
+        if (child.kind == detail::WireNodeKind::Text) {
+            out.append(child.textValue);
+        }
     }
+    return out;
+}
 
-    if (source.trimmed().isEmpty()) {
-        result.diagnostics.append(Diagnostic{
-            DiagnosticSeverity::Error,
-            QStringLiteral("VML_PARSE_ERROR"),
-            QStringLiteral("VML input is empty."),
-            std::nullopt,
-        });
-        return result;
+void renumberSubtreeIds(SubtreeNode& node, NodeId& cursor) {
+    node.id = cursor++;
+    for (auto& child : node.children) {
+        renumberSubtreeIds(child, cursor);
     }
+}
 
-    QString sanitized = source;
-    bool seenDoctype = false;
-    bool seenRootElement = false;
-    qsizetype i = 0;
-    const qsizetype len = source.size();
-    const QStringView view(source);
+void collectWireResolvedStyles(
+    const detail::WireSubtreeNode& wireNode,
+    QHash<NodeId, QStringList>& outStyles) {
+    if (wireNode.kind == detail::WireNodeKind::Element) {
+        QStringList stmts;
+        if (wireNode.resolvedStyleStatements.has_value()) {
+            stmts = *wireNode.resolvedStyleStatements;
+        }
+        outStyles.insert(static_cast<NodeId>(wireNode.id), std::move(stmts));
+    }
+    for (const auto& child : wireNode.children) {
+        if (child.kind == detail::WireNodeKind::Element
+            || child.kind == detail::WireNodeKind::DocumentFragment
+            || child.kind == detail::WireNodeKind::Document) {
+            collectWireResolvedStyles(child, outStyles);
+        }
+    }
+}
 
-    while (i < len) {
-        const qsizetype lt = source.indexOf(u'<', i);
-        if (lt < 0) {
-            break;
+void extractHeadMetadata(
+    const detail::WireSubtreeNode& headNode,
+    VmlHeadMetadata& head,
+    QVector<Diagnostic>& diagnostics) {
+    for (const auto& child : headNode.children) {
+        const bool isElement = (child.kind == detail::WireNodeKind::Element);
+        const bool isTemplate = (child.kind == detail::WireNodeKind::Template)
+            || (isElement && child.tagName == QLatin1StringView("template"));
+        if (!isElement && !isTemplate) {
+            continue;
         }
 
-        // Comment: <!-- ... -->
-        if (startsWithCaseInsensitive(view, lt, QLatin1StringView("<!--"))) {
-            const qsizetype endComment = source.indexOf(QStringLiteral("-->"), lt + 4);
-            if (endComment < 0) {
-                result.diagnostics.append(Diagnostic{
-                    DiagnosticSeverity::Error,
-                    QStringLiteral("VML_PARSE_ERROR"),
-                    QStringLiteral("Unterminated XML comment."),
+        if (isTemplate) {
+            const QString nameAttr = wireAttr(child, QLatin1StringView("name")).value_or(QString{});
+            const QString presAttr = wireAttr(child, QLatin1StringView("presentation")).value_or(QString{});
+            const auto kind = lifecycleTemplateKindFromString(nameAttr);
+
+            if (!kind.has_value()) {
+                diagnostics.append(Diagnostic{
+                    DiagnosticSeverity::Warning,
+                    QStringLiteral("VML_UNKNOWN_LIFECYCLE_TEMPLATE"),
+                    QStringLiteral("Unknown lifecycle template name '%1'.").arg(nameAttr),
                     std::nullopt,
                 });
-                return result;
+                continue;
+            }
+
+            LifecycleTemplate tmpl;
+            tmpl.kind = *kind;
+            tmpl.sourceTier = LifecycleTemplateTier::LiveHead;
+            if (!presAttr.isEmpty()) {
+                const auto parsedPres = lifecyclePresentationFromString(presAttr);
+                if (parsedPres.has_value()) {
+                    tmpl.presentation = *parsedPres;
+                } else {
+                    diagnostics.append(Diagnostic{
+                        DiagnosticSeverity::Warning,
+                        QStringLiteral("VML_UNKNOWN_LIFECYCLE_PRESENTATION"),
+                        QStringLiteral("Unknown lifecycle presentation '%1'; defaulting to 'automatic'.")
+                            .arg(presAttr),
+                        std::nullopt,
+                    });
+                }
+            }
+
+            const SubtreeNode convertedWrapper = detail::fromWireSubtreeNode(child, false);
+            QVector<SubtreeNode> children = convertedWrapper.children;
+            NodeId localNextId = 1;
+            for (auto& tmplChild : children) {
+                renumberSubtreeIds(tmplChild, localNextId);
+            }
+
+            if (children.size() == 1) {
+                tmpl.parsedRoot = children.first();
+                tmpl.vmlMarkup = VmlParser::serializeSubtreeToXml(*tmpl.parsedRoot);
+            } else if (!children.isEmpty()) {
+                SubtreeNode frag;
+                frag.id = localNextId++;
+                frag.kind = NodeKind::Fragment;
+                frag.children = std::move(children);
+                tmpl.vmlMarkup = VmlParser::serializeSubtreeToXml(frag);
+                tmpl.parsedRoot = std::move(frag);
+            }
+
+            head.lifecycleTemplates.append(std::move(tmpl));
+            continue;
+        }
+
+        const QString& tag = child.tagName;
+        if (tag == QLatin1StringView("title")) {
+            head.title = collectDirectText(child).trimmed();
+        } else if (tag == QLatin1StringView("link")) {
+            VmlStylesheetLink link;
+            link.rel = wireAttr(child, QLatin1StringView("rel")).value_or(QString{});
+            link.type = wireAttr(child, QLatin1StringView("type")).value_or(QString{});
+            link.href = wireAttr(child, QLatin1StringView("href")).value_or(QString{});
+            link.media = wireAttr(child, QLatin1StringView("media")).value_or(QString{});
+            head.links.append(link);
+            if (link.isStylesheet()) {
+                head.styleSources.append(VmlStyleSource{link});
+            }
+        } else if (tag == QLatin1StringView("style")) {
+            VmlInlineStyle style;
+            style.type = wireAttr(child, QLatin1StringView("type")).value_or(QString{});
+            style.media = wireAttr(child, QLatin1StringView("media")).value_or(QString{});
+            style.content = collectDirectText(child);
+            head.inlineStyles.append(style);
+            head.styleSources.append(VmlStyleSource{style});
+        } else if (tag == QLatin1StringView("meta")) {
+            const QString name = wireAttr(child, QLatin1StringView("name")).value_or(QString{});
+            const QString content = wireAttr(child, QLatin1StringView("content")).value_or(QString{});
+            if (!name.isEmpty()) {
+                head.meta.insert(name, content);
+            }
+        } else if (tag == QLatin1StringView("FontFace")) {
+            FontFaceDescriptor ff;
+            ff.family = wireAttr(child, QLatin1StringView("family")).value_or(QString{});
+            ff.src = wireAttr(child, QLatin1StringView("src")).value_or(QString{});
+            ff.weight = wireAttr(child, QLatin1StringView("weight")).value_or(QString{});
+            ff.style = wireAttr(child, QLatin1StringView("style")).value_or(QString{});
+            ff.display = wireAttr(child, QLatin1StringView("display")).value_or(QString{});
+            head.fontFaces.append(std::move(ff));
+        }
+    }
+}
+
+} // namespace
+
+namespace detail {
+
+bool validateQtVmlDoctypeProlog(
+    QStringView rawInput,
+    QString& outDoctype,
+    QVector<Diagnostic>& outDiagnostics) {
+    outDoctype.clear();
+    qsizetype i = 0;
+    const qsizetype len = rawInput.size();
+    if (len > 0 && rawInput[0] == QChar(0xFEFF)) {
+        i = 1;
+    }
+
+    while (i < len) {
+        const qsizetype lt = rawInput.indexOf(u'<', i);
+        if (lt < 0 || lt + 1 >= len) {
+            break;
+        }
+        if (startsWithCaseInsensitive(rawInput, lt, QLatin1StringView("<!--"))) {
+            const qsizetype endComment = rawInput.indexOf(QLatin1StringView("-->"), lt + 4);
+            if (endComment < 0) {
+                break; // Let crane-mock emit parse error.
             }
             i = endComment + 3;
             continue;
         }
-
-        // CDATA: <![CDATA[ ... ]]>
-        if (startsWithCaseInsensitive(view, lt, QLatin1StringView("<![CDATA["))) {
-            const qsizetype endCdata = source.indexOf(QStringLiteral("]]>"), lt + 9);
-            if (endCdata < 0) {
-                result.diagnostics.append(Diagnostic{
-                    DiagnosticSeverity::Error,
-                    QStringLiteral("VML_PARSE_ERROR"),
-                    QStringLiteral("Unterminated CDATA section."),
-                    std::nullopt,
-                });
-                return result;
-            }
-            i = endCdata + 3;
-            continue;
-        }
-
-        // Processing instruction / XML declaration: <? ... ?>
-        if (lt + 1 < len && source[lt + 1] == u'?') {
-            const qsizetype endPi = source.indexOf(QStringLiteral("?>"), lt + 2);
+        if (rawInput[lt + 1] == u'?') {
+            const qsizetype endPi = rawInput.indexOf(QLatin1StringView("?>"), lt + 2);
             if (endPi < 0) {
-                result.diagnostics.append(Diagnostic{
-                    DiagnosticSeverity::Error,
-                    QStringLiteral("VML_PARSE_ERROR"),
-                    QStringLiteral("Unterminated XML processing instruction."),
-                    std::nullopt,
-                });
-                return result;
+                break;
             }
             i = endPi + 2;
             continue;
         }
-
-        // Markup declaration: <! ... >
-        if (lt + 1 < len && source[lt + 1] == u'!') {
-            if (startsWithCaseInsensitive(view, lt, QLatin1StringView("<!ENTITY"))
-                || startsWithCaseInsensitive(view, lt, QLatin1StringView("<!ATTLIST"))
-                || startsWithCaseInsensitive(view, lt, QLatin1StringView("<!ELEMENT"))
-                || startsWithCaseInsensitive(view, lt, QLatin1StringView("<!NOTATION"))) {
-                result.diagnostics.append(Diagnostic{
-                    DiagnosticSeverity::Error,
-                    QStringLiteral("VML_SECURITY_ERROR"),
-                    QStringLiteral("Forbidden XML DTD declaration detected (ENTITY/ATTLIST/ELEMENT/NOTATION)."),
-                    std::nullopt,
-                });
-                return result;
+        if (startsWithCaseInsensitive(rawInput, lt, QLatin1StringView("<!DOCTYPE"))) {
+            const qsizetype pos = lt + 9;
+            if (pos >= len || !rawInput[pos].isSpace()) {
+                return true; // Let crane-mock reject malformed/unsafe DOCTYPE.
             }
-
-            if (startsWithCaseInsensitive(view, lt, QLatin1StringView("<!DOCTYPE"))) {
-                if (seenRootElement) {
-                    result.diagnostics.append(Diagnostic{
-                        DiagnosticSeverity::Error,
-                        QStringLiteral("VML_SECURITY_ERROR"),
-                        QStringLiteral("DOCTYPE declaration is only permitted in the document prolog."),
-                        std::nullopt,
-                    });
-                    return result;
+            qsizetype gt = -1;
+            for (qsizetype p = pos; p < len; ++p) {
+                const QChar ch = rawInput[p];
+                if (ch == u'[' || ch == u'"' || ch == u'\'') {
+                    return true; // Let crane-mock reject DTD subset / external identifiers.
                 }
-                if (seenDoctype) {
-                    result.diagnostics.append(Diagnostic{
-                        DiagnosticSeverity::Error,
-                        QStringLiteral("VML_SECURITY_ERROR"),
-                        QStringLiteral("Duplicate DOCTYPE declaration is not permitted."),
-                        std::nullopt,
-                    });
-                    return result;
+                if (ch == u'>') {
+                    gt = p;
+                    break;
                 }
-
-                // Scan for end of DOCTYPE while watching for forbidden internal subsets '[' or quotes.
-                qsizetype pos = lt + 9;
-                if (pos >= len || !source[pos].isSpace()) {
-                    result.diagnostics.append(Diagnostic{
-                        DiagnosticSeverity::Error,
-                        QStringLiteral("VML_SECURITY_ERROR"),
-                        QStringLiteral("Malformed DOCTYPE declaration."),
-                        std::nullopt,
-                    });
-                    return result;
-                }
-
-                qsizetype gt = -1;
-                for (qsizetype p = pos; p < len; ++p) {
-                    const QChar ch = source[p];
-                    if (ch == u'[') {
-                        result.diagnostics.append(Diagnostic{
-                            DiagnosticSeverity::Error,
-                            QStringLiteral("VML_SECURITY_ERROR"),
-                            QStringLiteral("DOCTYPE internal DTD subset is forbidden."),
-                            std::nullopt,
-                        });
-                        return result;
+            }
+            if (gt < 0) {
+                return true;
+            }
+            static const QRegularExpression kWhitespace(QStringLiteral("\\s+"));
+            const QString body = rawInput.mid(pos, gt - pos).trimmed().toString();
+            const QStringList tokens = body.split(kWhitespace, Qt::SkipEmptyParts);
+            if (tokens.size() == 1) {
+                const QString lowered = tokens.first().toLower();
+                if (lowered == QLatin1StringView("qt+vml") || lowered == QLatin1StringView("vml")) {
+                    if (outDoctype.isEmpty()) {
+                        outDoctype = lowered;
                     }
-                    if (ch == u'"' || ch == u'\'') {
-                        result.diagnostics.append(Diagnostic{
-                            DiagnosticSeverity::Error,
-                            QStringLiteral("VML_SECURITY_ERROR"),
-                            QStringLiteral("External DTD identifiers/literals in DOCTYPE are forbidden."),
-                            std::nullopt,
-                        });
-                        return result;
-                    }
-                    if (ch == u'>') {
-                        gt = p;
-                        break;
-                    }
-                }
-
-                if (gt < 0) {
-                    result.diagnostics.append(Diagnostic{
-                        DiagnosticSeverity::Error,
-                        QStringLiteral("VML_PARSE_ERROR"),
-                        QStringLiteral("Unterminated DOCTYPE declaration."),
-                        std::nullopt,
-                    });
-                    return result;
-                }
-
-                const QString body = source.mid(pos, gt - pos).trimmed();
-                static const QRegularExpression kWhitespace(QStringLiteral("\\s+"));
-                const QStringList tokens = body.split(kWhitespace, Qt::SkipEmptyParts);
-                for (const QString& tok : tokens) {
-                    const QString upper = tok.toUpper();
-                    if (upper == QLatin1StringView("SYSTEM") || upper == QLatin1StringView("PUBLIC")) {
-                        result.diagnostics.append(Diagnostic{
-                            DiagnosticSeverity::Error,
-                            QStringLiteral("VML_SECURITY_ERROR"),
-                            QStringLiteral("External DTD SYSTEM/PUBLIC declaration is forbidden."),
-                            std::nullopt,
-                        });
-                        return result;
-                    }
-                }
-
-                if (tokens.size() != 1) {
-                    result.diagnostics.append(Diagnostic{
-                        DiagnosticSeverity::Error,
-                        QStringLiteral("VML_SECURITY_ERROR"),
-                        QStringLiteral("Unsupported DOCTYPE declaration: '%1'.").arg(body),
-                        std::nullopt,
-                    });
-                    return result;
-                }
-
-                const QString loweredDoctype = tokens.first().toLower();
-                if (loweredDoctype != QLatin1StringView("qt+vml")
-                    && loweredDoctype != QLatin1StringView("vml")) {
-                    result.diagnostics.append(Diagnostic{
+                    // Continue scanning so duplicate DOCTYPE or trailing DTD declarations
+                    // are still passed to crane-mock's strict security scanner.
+                } else {
+                    outDiagnostics.append(Diagnostic{
                         DiagnosticSeverity::Error,
                         QStringLiteral("VML_SECURITY_ERROR"),
                         QStringLiteral("Unsupported VML doctype '%1'; expected 'qt+vml' or 'vml'.")
                             .arg(tokens.first()),
                         std::nullopt,
                     });
-                    return result;
+                    return false;
                 }
-
-                seenDoctype = true;
-                result.doctype = loweredDoctype;
-
-                // Replace the validated <!doctype ...> span with spaces (preserving newlines)
-                // because XML 1.0 Name rules forbid '+' in DOCTYPE names when read by QXmlStreamReader.
-                for (qsizetype p = lt; p <= gt; ++p) {
-                    if (sanitized[p] != u'\n' && sanitized[p] != u'\r') {
-                        sanitized[p] = u' ';
-                    }
-                }
-
-                i = gt + 1;
-                continue;
             }
-
-            result.diagnostics.append(Diagnostic{
-                DiagnosticSeverity::Error,
-                QStringLiteral("VML_SECURITY_ERROR"),
-                QStringLiteral("Forbidden XML declaration construct detected."),
-                std::nullopt,
-            });
-            return result;
+            i = gt + 1;
+            continue;
         }
-
-        // Start or end tag
-        if (lt + 1 < len && source[lt + 1] != u'/') {
-            seenRootElement = true;
+        if (rawInput[lt + 1] == u'!') {
+            return true; // Let crane-mock reject <!ENTITY/<!ATTLIST/etc.
         }
-        i = lt + 1;
+        // First element reached: stop prolog scan.
+        break;
     }
 
-    result.ok = true;
-    result.sanitizedXml = std::move(sanitized);
-    return result;
+    return true;
 }
 
-class DomBuilder {
-public:
-    explicit DomBuilder(QXmlStreamReader& reader, NodeId startNodeId, QVector<Diagnostic>& diagnostics)
-        : m_reader(reader)
-        , m_nextId(startNodeId == kInvalidNodeId ? 1 : startNodeId)
-        , m_diagnostics(diagnostics) {}
-
-    [[nodiscard]] NodeId nextId() const { return m_nextId; }
-
-    std::optional<SubtreeNode> parseElement(bool preserveSpaceInherited = false) {
-        if (m_reader.tokenType() != QXmlStreamReader::StartElement) {
-            return std::nullopt;
-        }
-
-        SubtreeNode node;
-        node.id = m_nextId++;
-        node.kind = NodeKind::Element;
-        node.tag = m_reader.qualifiedName().toString();
-
-        bool preserveSpace = preserveSpaceInherited;
-        for (const QXmlStreamAttribute& attr : m_reader.attributes()) {
-            const QString attrName = attr.qualifiedName().toString();
-            const QString attrValue = attr.value().toString();
-            node.attributes.insert(attrName, attrValue);
-            if (attrName == QLatin1StringView("xml:space")) {
-                preserveSpace = (attrValue == QLatin1StringView("preserve"));
-            }
-        }
-
-        while (!m_reader.atEnd()) {
-            const auto token = m_reader.readNext();
-            if (token == QXmlStreamReader::DTD || token == QXmlStreamReader::EntityReference) {
-                m_diagnostics.append(Diagnostic{
-                    DiagnosticSeverity::Error,
-                    QStringLiteral("VML_SECURITY_ERROR"),
-                    QStringLiteral("DTD or custom entity reference rejected by VML parser."),
-                    std::nullopt,
-                });
-                return std::nullopt;
-            }
-            if (token == QXmlStreamReader::StartElement) {
-                auto child = parseElement(preserveSpace);
-                if (!child.has_value()) {
-                    return std::nullopt;
-                }
-                node.children.append(std::move(*child));
-            } else if (token == QXmlStreamReader::Characters) {
-                const QString text = m_reader.text().toString();
-                if (preserveSpace || !isWhitespaceOnly(text)) {
-                    SubtreeNode textNode;
-                    textNode.id = m_nextId++;
-                    textNode.kind = NodeKind::Text;
-                    textNode.text = text;
-                    node.children.append(std::move(textNode));
-                }
-            } else if (token == QXmlStreamReader::EndElement) {
-                return node;
-            } else if (token == QXmlStreamReader::Invalid) {
-                return std::nullopt;
-            }
-        }
-
-        return std::nullopt;
-    }
-
-    QString readElementTextContent() {
-        QString content;
-        while (!m_reader.atEnd()) {
-            const auto token = m_reader.readNext();
-            if (token == QXmlStreamReader::DTD || token == QXmlStreamReader::EntityReference) {
-                m_diagnostics.append(Diagnostic{
-                    DiagnosticSeverity::Error,
-                    QStringLiteral("VML_SECURITY_ERROR"),
-                    QStringLiteral("DTD or custom entity reference rejected by VML parser."),
-                    std::nullopt,
-                });
-                return {};
-            }
-            if (token == QXmlStreamReader::Characters) {
-                content.append(m_reader.text());
-            } else if (token == QXmlStreamReader::StartElement) {
-                // Skip unexpected nested elements inside text-only head nodes cleanly.
-                m_reader.skipCurrentElement();
-            } else if (token == QXmlStreamReader::EndElement || token == QXmlStreamReader::Invalid) {
+bool extractVmlDocumentFromWire(
+    const WireSubtreeNode& wireDoc,
+    NodeId nextNodeId,
+    const QString& doctype,
+    ParsedVmlDocument& outDocument,
+    QVector<Diagnostic>& outDiagnostics,
+    QHash<NodeId, QStringList>* outResolvedStyles) {
+    const WireSubtreeNode* rootElement = nullptr;
+    if (wireDoc.kind == WireNodeKind::Document) {
+        for (const auto& child : wireDoc.children) {
+            if (child.kind == WireNodeKind::Element) {
+                rootElement = &child;
                 break;
             }
         }
-        return content;
+    } else if (wireDoc.kind == WireNodeKind::Element) {
+        rootElement = &wireDoc;
     }
 
-    bool parseHead(VmlHeadMetadata& head) {
-        while (!m_reader.atEnd()) {
-            const auto token = m_reader.readNext();
-            if (token == QXmlStreamReader::DTD || token == QXmlStreamReader::EntityReference) {
-                m_diagnostics.append(Diagnostic{
-                    DiagnosticSeverity::Error,
-                    QStringLiteral("VML_SECURITY_ERROR"),
-                    QStringLiteral("DTD or custom entity reference rejected in <head>."),
-                    std::nullopt,
-                });
-                return false;
-            }
-            if (token == QXmlStreamReader::EndElement) {
-                return true;
-            }
-            if (token == QXmlStreamReader::Invalid) {
-                return false;
-            }
-            if (token != QXmlStreamReader::StartElement) {
-                continue;
-            }
-
-            const QString tag = m_reader.qualifiedName().toString();
-            const auto attrs = m_reader.attributes();
-
-            if (tag == QLatin1StringView("title")) {
-                head.title = readElementTextContent().trimmed();
-            } else if (tag == QLatin1StringView("link")) {
-                VmlStylesheetLink link;
-                link.rel = attrs.value(QStringLiteral("rel")).toString();
-                link.type = attrs.value(QStringLiteral("type")).toString();
-                link.href = attrs.value(QStringLiteral("href")).toString();
-                link.media = attrs.value(QStringLiteral("media")).toString();
-                head.links.append(link);
-                if (link.isStylesheet()) {
-                    head.styleSources.append(VmlStyleSource{link});
-                }
-                m_reader.skipCurrentElement();
-            } else if (tag == QLatin1StringView("style")) {
-                VmlInlineStyle style;
-                style.type = attrs.value(QStringLiteral("type")).toString();
-                style.media = attrs.value(QStringLiteral("media")).toString();
-                style.content = readElementTextContent();
-                head.inlineStyles.append(style);
-                head.styleSources.append(VmlStyleSource{style});
-            } else if (tag == QLatin1StringView("meta")) {
-                const QString name = attrs.value(QStringLiteral("name")).toString();
-                const QString content = attrs.value(QStringLiteral("content")).toString();
-                if (!name.isEmpty()) {
-                    head.meta.insert(name, content);
-                }
-                m_reader.skipCurrentElement();
-            } else if (tag == QLatin1StringView("FontFace")) {
-                FontFaceDescriptor ff;
-                ff.family = attrs.value(QStringLiteral("family")).toString();
-                ff.src = attrs.value(QStringLiteral("src")).toString();
-                ff.weight = attrs.value(QStringLiteral("weight")).toString();
-                ff.style = attrs.value(QStringLiteral("style")).toString();
-                ff.display = attrs.value(QStringLiteral("display")).toString();
-                head.fontFaces.append(std::move(ff));
-                m_reader.skipCurrentElement();
-            } else if (tag == QLatin1StringView("template")) {
-                const QString nameAttr = attrs.value(QStringLiteral("name")).toString();
-                const QString presAttr = attrs.value(QStringLiteral("presentation")).toString();
-                const auto kind = lifecycleTemplateKindFromString(nameAttr);
-
-                // Parse children inside <template> with local sequential IDs starting at 1
-                // so the template subtree is self-contained when rendered independently.
-                DomBuilder templateBuilder(m_reader, 1, m_diagnostics);
-                QVector<SubtreeNode> children;
-                while (!m_reader.atEnd()) {
-                    const auto t = m_reader.readNext();
-                    if (t == QXmlStreamReader::EndElement) {
-                        break;
-                    }
-                    if (t == QXmlStreamReader::Invalid) {
-                        return false;
-                    }
-                    if (t == QXmlStreamReader::StartElement) {
-                        auto child = templateBuilder.parseElement();
-                        if (!child.has_value()) {
-                            return false;
-                        }
-                        children.append(std::move(*child));
-                    } else if (t == QXmlStreamReader::Characters) {
-                        const QString txt = m_reader.text().toString();
-                        if (!isWhitespaceOnly(txt)) {
-                            SubtreeNode textNode;
-                            textNode.id = templateBuilder.m_nextId++;
-                            textNode.kind = NodeKind::Text;
-                            textNode.text = txt;
-                            children.append(std::move(textNode));
-                        }
-                    }
-                }
-
-                if (!kind.has_value()) {
-                    m_diagnostics.append(Diagnostic{
-                        DiagnosticSeverity::Warning,
-                        QStringLiteral("VML_UNKNOWN_LIFECYCLE_TEMPLATE"),
-                        QStringLiteral("Unknown lifecycle template name '%1'.").arg(nameAttr),
-                        std::nullopt,
-                    });
-                    continue;
-                }
-
-                LifecycleTemplate tmpl;
-                tmpl.kind = *kind;
-                tmpl.sourceTier = LifecycleTemplateTier::LiveHead;
-                if (!presAttr.isEmpty()) {
-                    const auto parsedPres = lifecyclePresentationFromString(presAttr);
-                    if (parsedPres.has_value()) {
-                        tmpl.presentation = *parsedPres;
-                    } else {
-                        m_diagnostics.append(Diagnostic{
-                            DiagnosticSeverity::Warning,
-                            QStringLiteral("VML_UNKNOWN_LIFECYCLE_PRESENTATION"),
-                            QStringLiteral("Unknown lifecycle presentation '%1'; defaulting to 'automatic'.")
-                                .arg(presAttr),
-                            std::nullopt,
-                        });
-                    }
-                }
-
-                if (children.size() == 1) {
-                    tmpl.parsedRoot = children.first();
-                    tmpl.vmlMarkup = VmlParser::serializeSubtreeToXml(*tmpl.parsedRoot);
-                } else if (!children.isEmpty()) {
-                    SubtreeNode frag;
-                    frag.id = templateBuilder.m_nextId++;
-                    frag.kind = NodeKind::Fragment;
-                    frag.children = std::move(children);
-                    tmpl.vmlMarkup = VmlParser::serializeSubtreeToXml(frag);
-                    tmpl.parsedRoot = std::move(frag);
-                }
-
-                head.lifecycleTemplates.append(std::move(tmpl));
-            } else {
-                m_reader.skipCurrentElement();
-            }
-
-            if (m_reader.hasError()) {
-                return false;
-            }
-        }
+    if (rootElement == nullptr) {
+        outDiagnostics.append(Diagnostic{
+            DiagnosticSeverity::Error,
+            QStringLiteral("VML_PARSE_ERROR"),
+            QStringLiteral("No root element found in VML input."),
+            std::nullopt,
+        });
         return false;
     }
 
-private:
-    QXmlStreamReader& m_reader;
-    NodeId m_nextId;
-    QVector<Diagnostic>& m_diagnostics;
-};
+    ParsedVmlDocument doc;
+    doc.doctype = doctype;
+    NodeId maxNextId = nextNodeId == kInvalidNodeId ? 1 : nextNodeId;
 
-void writeSubtreeNode(QXmlStreamWriter& writer, const SubtreeNode& node) {
-    if (node.kind == NodeKind::Text) {
-        writer.writeCharacters(node.text);
-        return;
-    }
-    if (node.kind == NodeKind::Fragment) {
-        for (const auto& child : node.children) {
-            writeSubtreeNode(writer, child);
+    if (rootElement->tagName == QLatin1StringView("vml")) {
+        doc.isFragment = false;
+        const WireSubtreeNode* bodyWire = nullptr;
+        QVector<const WireSubtreeNode*> directWires;
+
+        for (const auto& section : rootElement->children) {
+            if (section.kind != WireNodeKind::Element) {
+                continue;
+            }
+            if (section.tagName == QLatin1StringView("head")) {
+                extractHeadMetadata(section, doc.head, outDiagnostics);
+            } else if (section.tagName == QLatin1StringView("body")) {
+                bodyWire = &section;
+            } else {
+                directWires.append(&section);
+            }
         }
-        return;
+
+        if (bodyWire != nullptr) {
+            doc.root = fromWireSubtreeNode(*bodyWire, false);
+            if (outResolvedStyles != nullptr) {
+                collectWireResolvedStyles(*bodyWire, *outResolvedStyles);
+            }
+        } else if (directWires.size() == 1) {
+            doc.root = fromWireSubtreeNode(*directWires.first(), false);
+            if (outResolvedStyles != nullptr) {
+                collectWireResolvedStyles(*directWires.first(), *outResolvedStyles);
+            }
+        } else {
+            SubtreeNode body;
+            body.id = maxNextId++;
+            body.kind = directWires.isEmpty() ? NodeKind::Element : NodeKind::Fragment;
+            if (directWires.isEmpty()) {
+                body.tag = QStringLiteral("body");
+            }
+            for (const WireSubtreeNode* direct : directWires) {
+                body.children.append(fromWireSubtreeNode(*direct, false));
+                if (outResolvedStyles != nullptr) {
+                    collectWireResolvedStyles(*direct, *outResolvedStyles);
+                }
+            }
+            doc.root = std::move(body);
+        }
+    } else {
+        doc.isFragment = true;
+        doc.root = fromWireSubtreeNode(*rootElement, false);
+        if (outResolvedStyles != nullptr) {
+            collectWireResolvedStyles(*rootElement, *outResolvedStyles);
+        }
     }
-    writer.writeStartElement(node.tag);
-    for (auto it = node.attributes.cbegin(); it != node.attributes.cend(); ++it) {
-        writer.writeAttribute(it.key(), it.value());
-    }
-    for (const auto& child : node.children) {
-        writeSubtreeNode(writer, child);
-    }
-    writer.writeEndElement();
+
+    doc.nextNodeId = std::max<NodeId>(maxNextId, doc.root.id + 1);
+    outDocument = std::move(doc);
+    return true;
 }
 
-} // namespace
+} // namespace detail
 
 bool VmlStylesheetLink::isStylesheet() const {
     static const QRegularExpression kWhitespace(QStringLiteral("\\s+"));
@@ -545,138 +358,88 @@ bool VmlStylesheetLink::isStylesheet() const {
 VmlParseResult VmlParser::parse(QStringView vmlSource, NodeId startNodeId) {
     VmlParseResult result;
 
-    const SanitizedPrologResult prolog = scanAndSanitizeProlog(vmlSource);
-    result.diagnostics.append(prolog.diagnostics);
-    if (!prolog.ok) {
+    if (vmlSource.trimmed().isEmpty()) {
+        result.diagnostics.append(Diagnostic{
+            DiagnosticSeverity::Error,
+            QStringLiteral("VML_PARSE_ERROR"),
+            QStringLiteral("VML input is empty."),
+            std::nullopt,
+        });
         return result;
     }
 
-    QXmlStreamReader reader(prolog.sanitizedXml);
-    reader.setNamespaceProcessing(false);
-    reader.setEntityExpansionLimit(1);
+    QString doctype;
+    if (!detail::validateQtVmlDoctypeProlog(vmlSource, doctype, result.diagnostics)) {
+        return result;
+    }
+
+    const QByteArray utf8 = vmlSource.toUtf8();
+    crane_node_id nextId = (startNodeId == kInvalidNodeId) ? 1 : static_cast<crane_node_id>(startNodeId);
+    detail::OwnedCraneBytes wireOut;
+    detail::OwnedCraneBytes errOut;
+    uint32_t errLine = 0;
+    uint32_t errCol = 0;
+
+    const crane_mock_status status = crane_vml_parse_ex(
+        detail::asCraneBytes(utf8),
+        &nextId,
+        /*extract_envelope=*/false,
+        wireOut.outPtr(),
+        errOut.outPtr(),
+        &errLine,
+        &errCol);
+
+    if (status != CRANE_MOCK_OK) {
+        const QString errMsg = errOut.toQString();
+        const bool isSecurity = errMsg.contains(QLatin1StringView("security violation"), Qt::CaseInsensitive);
+        result.diagnostics.append(Diagnostic{
+            DiagnosticSeverity::Error,
+            isSecurity ? QStringLiteral("VML_SECURITY_ERROR") : QStringLiteral("VML_PARSE_ERROR"),
+            errMsg.isEmpty()
+                ? QStringLiteral("VML parse error at line %1, column %2.").arg(errLine).arg(errCol)
+                : errMsg,
+            std::nullopt,
+        });
+        return result;
+    }
+
+    detail::WireDecoder dec(wireOut.view());
+    detail::WireSubtreeNode wireDoc;
+    if (!dec.readSubtreeNode(wireDoc)) {
+        result.diagnostics.append(Diagnostic{
+            DiagnosticSeverity::Error,
+            QStringLiteral("VML_PARSE_ERROR"),
+            QStringLiteral("Failed to decode parsed VML wire subtree."),
+            std::nullopt,
+        });
+        return result;
+    }
 
     ParsedVmlDocument doc;
-    doc.doctype = prolog.doctype;
-
-    bool foundFirstElement = false;
-    DomBuilder builder(reader, startNodeId, result.diagnostics);
-
-    while (!reader.atEnd()) {
-        const auto token = reader.readNext();
-        if (token == QXmlStreamReader::DTD || token == QXmlStreamReader::EntityReference) {
-            result.diagnostics.append(Diagnostic{
-                DiagnosticSeverity::Error,
-                QStringLiteral("VML_SECURITY_ERROR"),
-                QStringLiteral("DTD or custom entity reference rejected by VML parser."),
-                std::nullopt,
-            });
-            return result;
-        }
-        if (token == QXmlStreamReader::StartElement) {
-            foundFirstElement = true;
-            const QString rootTag = reader.qualifiedName().toString();
-            if (rootTag == QLatin1StringView("vml")) {
-                doc.isFragment = false;
-                bool hasBody = false;
-                QVector<SubtreeNode> directChildren;
-
-                while (!reader.atEnd()) {
-                    const auto childToken = reader.readNext();
-                    if (childToken == QXmlStreamReader::EndElement) {
-                        break;
-                    }
-                    if (childToken == QXmlStreamReader::Invalid) {
-                        break;
-                    }
-                    if (childToken == QXmlStreamReader::StartElement) {
-                        const QString sectionTag = reader.qualifiedName().toString();
-                        if (sectionTag == QLatin1StringView("head")) {
-                            if (!builder.parseHead(doc.head)) {
-                                break;
-                            }
-                        } else if (sectionTag == QLatin1StringView("body")) {
-                            auto bodyNode = builder.parseElement();
-                            if (!bodyNode.has_value()) {
-                                break;
-                            }
-                            doc.root = std::move(*bodyNode);
-                            hasBody = true;
-                        } else {
-                            auto node = builder.parseElement();
-                            if (!node.has_value()) {
-                                break;
-                            }
-                            directChildren.append(std::move(*node));
-                        }
-                    }
-                }
-
-                if (!hasBody) {
-                    if (directChildren.size() == 1) {
-                        doc.root = std::move(directChildren.first());
-                    } else {
-                        SubtreeNode body;
-                        body.id = builder.nextId();
-                        body.kind = directChildren.isEmpty() ? NodeKind::Element : NodeKind::Fragment;
-                        if (directChildren.isEmpty()) {
-                            body.tag = QStringLiteral("body");
-                        }
-                        body.children = std::move(directChildren);
-                        doc.root = std::move(body);
-                    }
-                }
-            } else {
-                doc.isFragment = true;
-                auto rootNode = builder.parseElement();
-                if (rootNode.has_value()) {
-                    doc.root = std::move(*rootNode);
-                }
-            }
-        }
-    }
-
-    if (reader.hasError()) {
-        result.diagnostics.append(Diagnostic{
-            DiagnosticSeverity::Error,
-            QStringLiteral("VML_PARSE_ERROR"),
-            QStringLiteral("XML parse error at line %1, column %2: %3")
-                .arg(reader.lineNumber())
-                .arg(reader.columnNumber())
-                .arg(reader.errorString()),
-            std::nullopt,
-        });
+    if (!detail::extractVmlDocumentFromWire(
+            wireDoc,
+            static_cast<NodeId>(nextId),
+            doctype,
+            doc,
+            result.diagnostics)) {
         return result;
     }
 
-    // Check if any security error diagnostic was emitted while building DOM.
-    for (const auto& diag : result.diagnostics) {
-        if (diag.severity == DiagnosticSeverity::Error) {
-            return result;
-        }
-    }
-
-    if (!foundFirstElement) {
-        result.diagnostics.append(Diagnostic{
-            DiagnosticSeverity::Error,
-            QStringLiteral("VML_PARSE_ERROR"),
-            QStringLiteral("No root element found in VML input."),
-            std::nullopt,
-        });
-        return result;
-    }
-
-    doc.nextNodeId = std::max(builder.nextId(), doc.root.id + 1);
     result.ok = true;
     result.document = std::move(doc);
     return result;
 }
 
 QString VmlParser::serializeSubtreeToXml(const SubtreeNode& node) {
-    QString xml;
-    QXmlStreamWriter writer(&xml);
-    writer.setAutoFormatting(false);
-    writeSubtreeNode(writer, node);
-    return xml;
+    detail::WireEncoder enc;
+    enc.writeSubtreeNode(detail::toWireSubtreeNode(node));
+
+    detail::OwnedCraneBytes outVml;
+    const crane_mock_status status = crane_vml_serialize(enc.view(), outVml.outPtr());
+    if (status != CRANE_MOCK_OK) {
+        return {};
+    }
+    return outVml.toQString();
 }
 
 } // namespace fyre::bridge

@@ -1,10 +1,11 @@
 #include "fyre/bridge/vss.h"
 
+#include "crane_wire_codec.h"
+
 #include <QRegularExpression>
 
 #include <algorithm>
-#include <cmath>
-#include <limits>
+#include <functional>
 
 namespace fyre::bridge {
 
@@ -12,10 +13,6 @@ namespace {
 
 bool isIdentChar(QChar ch) {
     return ch.isLetterOrNumber() || ch == u'_' || ch == u'-';
-}
-
-bool isIdentStart(QChar ch) {
-    return ch.isLetter() || ch == u'_' || ch == u'-';
 }
 
 QString unquoteString(QStringView text) {
@@ -43,62 +40,6 @@ QString unquoteString(QStringView text) {
         return out;
     }
     return trimmed.toString();
-}
-
-QStringList splitTopLevel(QStringView input, QChar delimiter) {
-    QStringList result;
-    QString current;
-    int parenDepth = 0;
-    int bracketDepth = 0;
-    QChar activeQuote;
-    bool escaped = false;
-
-    for (QChar ch : input) {
-        if (escaped) {
-            current.append(ch);
-            escaped = false;
-            continue;
-        }
-        if (!activeQuote.isNull()) {
-            current.append(ch);
-            if (ch == u'\\') {
-                escaped = true;
-            } else if (ch == activeQuote) {
-                activeQuote = QChar();
-            }
-            continue;
-        }
-        if (ch == u'"' || ch == u'\'') {
-            activeQuote = ch;
-            current.append(ch);
-        } else if (ch == u'(') {
-            ++parenDepth;
-            current.append(ch);
-        } else if (ch == u')') {
-            if (parenDepth > 0) {
-                --parenDepth;
-            }
-            current.append(ch);
-        } else if (ch == u'[') {
-            ++bracketDepth;
-            current.append(ch);
-        } else if (ch == u']') {
-            if (bracketDepth > 0) {
-                --bracketDepth;
-            }
-            current.append(ch);
-        } else if (ch == delimiter && parenDepth == 0 && bracketDepth == 0) {
-            result.append(current);
-            current.clear();
-        } else {
-            current.append(ch);
-        }
-    }
-
-    if (!current.isEmpty() || !result.isEmpty()) {
-        result.append(current);
-    }
-    return result;
 }
 
 qsizetype findMatchingDelimiter(QStringView text, qsizetype openPos, QChar openChar, QChar closeChar) {
@@ -174,311 +115,6 @@ qsizetype findTopLevelChar(QStringView text, QChar target, qsizetype start = 0) 
     }
     return -1;
 }
-
-std::optional<double> parseNumericPx(QStringView raw) {
-    QString s = raw.trimmed().toString().toLower();
-    if (s.endsWith(QLatin1StringView("px"))) {
-        s.chop(2);
-        s = s.trimmed();
-    }
-    bool ok = false;
-    const double val = s.toDouble(&ok);
-    if (!ok || !std::isfinite(val)) {
-        return std::nullopt;
-    }
-    return val;
-}
-
-bool compareNumeric(double lhs, QStringView op, double rhs) {
-    if (op == u"<") {
-        return lhs < rhs;
-    }
-    if (op == u"<=") {
-        return lhs <= rhs;
-    }
-    if (op == u">") {
-        return lhs > rhs;
-    }
-    if (op == u">=") {
-        return lhs >= rhs;
-    }
-    if (op == u"=") {
-        return std::abs(lhs - rhs) < 1e-6;
-    }
-    return false;
-}
-
-std::optional<double> profileNumericFeature(QStringView feature, const ClientProfile& profile) {
-    const QString lowered = feature.trimmed().toString().toLower();
-    if (lowered == QLatin1StringView("width")) {
-        return static_cast<double>(profile.width);
-    }
-    if (lowered == QLatin1StringView("height")) {
-        return static_cast<double>(profile.height);
-    }
-    if (lowered == QLatin1StringView("scale")) {
-        return profile.scale;
-    }
-    return std::nullopt;
-}
-
-bool evaluateMediaFeature(QStringView featureExpr, const ClientProfile& profile) {
-    const QString expr = featureExpr.trimmed().toString();
-    if (expr.isEmpty()) {
-        return false;
-    }
-
-    // Range syntax: e.g. "width >= 1024px" or "800px <= width <= 1600px"
-    const qsizetype colonPos = expr.indexOf(u':');
-    if (colonPos < 0) {
-        static const QRegularExpression kDoubleRange(
-            QStringLiteral("^\\s*([0-9.]+(?:px)?)\\s*(<=|<|>=|>)\\s*([a-z-]+)\\s*(<=|<|>=|>)\\s*([0-9.]+(?:px)?)\\s*$"),
-            QRegularExpression::CaseInsensitiveOption);
-        if (const auto match = kDoubleRange.match(expr); match.hasMatch()) {
-            const auto leftVal = parseNumericPx(match.capturedView(1));
-            const auto featVal = profileNumericFeature(match.capturedView(3), profile);
-            const auto rightVal = parseNumericPx(match.capturedView(5));
-            if (leftVal.has_value() && featVal.has_value() && rightVal.has_value()) {
-                return compareNumeric(*leftVal, match.capturedView(2), *featVal)
-                    && compareNumeric(*featVal, match.capturedView(4), *rightVal);
-            }
-            return false;
-        }
-
-        static const QRegularExpression kSingleRange(
-            QStringLiteral("^\\s*([a-z-]+)\\s*(<=|<|>=|>|=)\\s*([0-9.]+(?:px)?)\\s*$"),
-            QRegularExpression::CaseInsensitiveOption);
-        if (const auto match = kSingleRange.match(expr); match.hasMatch()) {
-            const auto featVal = profileNumericFeature(match.capturedView(1), profile);
-            const auto rhsVal = parseNumericPx(match.capturedView(3));
-            if (featVal.has_value() && rhsVal.has_value()) {
-                return compareNumeric(*featVal, match.capturedView(2), *rhsVal);
-            }
-            return false;
-        }
-
-        // Boolean feature name without value
-        const QString lowered = expr.toLower();
-        if (lowered == QLatin1StringView("tiling")) {
-            return profile.tiling;
-        }
-        if (lowered == QLatin1StringView("prefers-reduced-motion")) {
-            return profile.reducedMotion;
-        }
-        return false;
-    }
-
-    const QString name = expr.left(colonPos).trimmed().toLower();
-    const QString value = unquoteString(QStringView(expr).mid(colonPos + 1)).trimmed().toLower();
-
-    if (name == QLatin1StringView("color-scheme")) {
-        return value == toWireString(profile.colorScheme);
-    }
-    if (name == QLatin1StringView("target")) {
-        return value == toWireString(profile.target);
-    }
-    if (name == QLatin1StringView("compositor")) {
-        return value == profile.compositor.trimmed().toLower();
-    }
-    if (name == QLatin1StringView("theme")) {
-        return value == toWireString(profile.theme);
-    }
-    if (name == QLatin1StringView("tiling")) {
-        if (value == QLatin1StringView("true") || value == QLatin1StringView("1")) {
-            return profile.tiling;
-        }
-        if (value == QLatin1StringView("false") || value == QLatin1StringView("0")) {
-            return !profile.tiling;
-        }
-        return false;
-    }
-    if (name == QLatin1StringView("prefers-reduced-motion")) {
-        if (value == QLatin1StringView("reduce") || value == QLatin1StringView("true")) {
-            return profile.reducedMotion;
-        }
-        if (value == QLatin1StringView("no-preference") || value == QLatin1StringView("false")) {
-            return !profile.reducedMotion;
-        }
-        return false;
-    }
-    if (name == QLatin1StringView("min-width")) {
-        const auto px = parseNumericPx(value);
-        return px.has_value() && static_cast<double>(profile.width) >= *px;
-    }
-    if (name == QLatin1StringView("max-width")) {
-        const auto px = parseNumericPx(value);
-        return px.has_value() && static_cast<double>(profile.width) <= *px;
-    }
-    if (name == QLatin1StringView("width")) {
-        const auto px = parseNumericPx(value);
-        return px.has_value() && std::abs(static_cast<double>(profile.width) - *px) < 1e-6;
-    }
-    if (name == QLatin1StringView("min-height")) {
-        const auto px = parseNumericPx(value);
-        return px.has_value() && static_cast<double>(profile.height) >= *px;
-    }
-    if (name == QLatin1StringView("max-height")) {
-        const auto px = parseNumericPx(value);
-        return px.has_value() && static_cast<double>(profile.height) <= *px;
-    }
-    if (name == QLatin1StringView("height")) {
-        const auto px = parseNumericPx(value);
-        return px.has_value() && std::abs(static_cast<double>(profile.height) - *px) < 1e-6;
-    }
-    if (name == QLatin1StringView("min-scale")) {
-        const auto s = parseNumericPx(value);
-        return s.has_value() && profile.scale >= *s;
-    }
-    if (name == QLatin1StringView("max-scale")) {
-        const auto s = parseNumericPx(value);
-        return s.has_value() && profile.scale <= *s;
-    }
-    if (name == QLatin1StringView("scale")) {
-        const auto s = parseNumericPx(value);
-        return s.has_value() && std::abs(profile.scale - *s) < 1e-6;
-    }
-    if (name == QLatin1StringView("locale")) {
-        return value == profile.locale.trimmed().toLower();
-    }
-
-    return false;
-}
-
-class MediaExprParser {
-public:
-    MediaExprParser(QStringView input, const ClientProfile& profile)
-        : m_input(input)
-        , m_profile(profile) {}
-
-    bool parse() {
-        skipWs();
-        if (atEnd()) {
-            return true;
-        }
-        // Handle CSS Media Queries Level 4 leading "not <media-type> and <condition>"
-        // vs "not (<condition>)" cleanly by parsing as boolean expression.
-        return parseOr();
-    }
-
-private:
-    bool atEnd() const { return m_pos >= m_input.size(); }
-
-    void skipWs() {
-        while (!atEnd() && m_input[m_pos].isSpace()) {
-            ++m_pos;
-        }
-    }
-
-    bool consumeKeyword(QLatin1StringView kw) {
-        skipWs();
-        if (m_pos + kw.size() > m_input.size()) {
-            return false;
-        }
-        if (m_input.mid(m_pos, kw.size()).compare(kw, Qt::CaseInsensitive) != 0) {
-            return false;
-        }
-        const qsizetype after = m_pos + kw.size();
-        if (after < m_input.size() && (isIdentChar(m_input[after]))) {
-            return false;
-        }
-        m_pos = after;
-        return true;
-    }
-
-    bool parseOr() {
-        bool lhs = parseAnd();
-        while (consumeKeyword(QLatin1StringView("or"))) {
-            const bool rhs = parseAnd();
-            lhs = lhs || rhs;
-        }
-        return lhs;
-    }
-
-    bool parseAnd() {
-        bool lhs = parseUnary();
-        while (consumeKeyword(QLatin1StringView("and"))) {
-            const bool rhs = parseUnary();
-            lhs = lhs && rhs;
-        }
-        return lhs;
-    }
-
-    bool parseUnary() {
-        skipWs();
-        if (consumeKeyword(QLatin1StringView("only"))) {
-            return parseUnary();
-        }
-        if (consumeKeyword(QLatin1StringView("not"))) {
-            // Per CSS Media Queries, "not screen and (color-scheme: light)" negates the whole query.
-            // Whereas inside parens or before a paren "not (a) and (b)" negates the single factor
-            // unless followed by a media type.
-            skipWs();
-            const qsizetype saved = m_pos;
-            if (consumeKeyword(QLatin1StringView("all")) || consumeKeyword(QLatin1StringView("screen"))) {
-                bool rest = true;
-                while (consumeKeyword(QLatin1StringView("and"))) {
-                    rest = rest && parseUnary();
-                }
-                return !rest;
-            }
-            if (consumeKeyword(QLatin1StringView("print"))) {
-                bool rest = false;
-                while (consumeKeyword(QLatin1StringView("and"))) {
-                    (void)parseUnary();
-                }
-                return !rest;
-            }
-            m_pos = saved;
-            return !parseUnary();
-        }
-        return parsePrimary();
-    }
-
-    bool parsePrimary() {
-        skipWs();
-        if (atEnd()) {
-            return false;
-        }
-        if (m_input[m_pos] == u'(') {
-            const qsizetype close = findMatchingDelimiter(m_input, m_pos, u'(', u')');
-            if (close < 0) {
-                m_pos = m_input.size();
-                return false;
-            }
-            const QStringView inner = m_input.mid(m_pos + 1, close - m_pos - 1).trimmed();
-            m_pos = close + 1;
-
-            // Check if inner contains nested parens or boolean keywords ("not ", " and ", " or ")
-            const bool isCompound = inner.startsWith(u'(')
-                || inner.startsWith(QLatin1StringView("not "), Qt::CaseInsensitive)
-                || inner.startsWith(QLatin1StringView("not("), Qt::CaseInsensitive)
-                || inner.contains(QLatin1StringView(" and "), Qt::CaseInsensitive)
-                || inner.contains(QLatin1StringView(" or "), Qt::CaseInsensitive);
-            if (isCompound) {
-                MediaExprParser nested(inner, m_profile);
-                return nested.parse();
-            }
-            return evaluateMediaFeature(inner, m_profile);
-        }
-
-        if (consumeKeyword(QLatin1StringView("all")) || consumeKeyword(QLatin1StringView("screen"))) {
-            return true;
-        }
-        if (consumeKeyword(QLatin1StringView("print"))) {
-            return false;
-        }
-
-        // Consume unknown token to avoid infinite loops.
-        while (!atEnd() && !m_input[m_pos].isSpace() && m_input[m_pos] != u'(' && m_input[m_pos] != u')') {
-            ++m_pos;
-        }
-        return false;
-    }
-
-    QStringView m_input;
-    const ClientProfile& m_profile;
-    qsizetype m_pos = 0;
-};
 
 class SupportsExprParser {
 public:
@@ -573,7 +209,6 @@ private:
             return false;
         }
 
-        // Functional queries: selector(...), modifier(...), feature(...)
         const qsizetype identStart = m_pos;
         while (!atEnd() && isIdentChar(m_input[m_pos])) {
             ++m_pos;
@@ -620,7 +255,7 @@ private:
             if (funcName == QLatin1StringView("feature")) {
                 return m_caps.hasFeature(arg);
             }
-            return false;
+            return m_caps.hasModifier(funcName) || m_caps.hasProperty(funcName);
         }
         m_pos = identStart;
 
@@ -648,7 +283,6 @@ private:
             return evaluateAtomicCondition(inner);
         }
 
-        // Consume unknown token safely.
         while (!atEnd() && !m_input[m_pos].isSpace() && m_input[m_pos] != u'(' && m_input[m_pos] != u')') {
             ++m_pos;
         }
@@ -669,7 +303,6 @@ std::optional<VssNthFormula> parseNthFormula(QStringView raw) {
         return VssNthFormula{2, 0};
     }
 
-    // Remove whitespace inside the formula (e.g. "2n + 1" -> "2n+1")
     QString compact;
     compact.reserve(s.size());
     for (QChar ch : s) {
@@ -722,1040 +355,281 @@ std::optional<VssNthFormula> parseNthFormula(QStringView raw) {
     return VssNthFormula{a, b};
 }
 
-QString resolveRelativeUrl(const QString& baseUrl, const QString& importUrl) {
-    const QString trimmed = importUrl.trimmed();
-    if (trimmed.isEmpty() || trimmed.startsWith(u'/') || trimmed.contains(QStringLiteral("://"))) {
-        return trimmed;
+std::optional<QString> resolveUrlViaCrane(const QString& rawUrl, const QString& baseUrl, bool allowData) {
+    const QByteArray rawUtf8 = rawUrl.toUtf8();
+    const QByteArray baseUtf8 = baseUrl.toUtf8();
+    detail::OwnedCraneBytes resolved;
+    const crane_mock_status status = crane_vss_resolve_url_ex(
+        detail::asCraneBytes(rawUtf8),
+        detail::asCraneBytes(baseUtf8),
+        allowData,
+        resolved.outPtr());
+    if (status != CRANE_MOCK_OK) {
+        return std::nullopt;
     }
-    const qsizetype lastSlash = baseUrl.lastIndexOf(u'/');
-    if (lastSlash < 0) {
-        return trimmed;
-    }
-    const QString prefix = baseUrl.left(lastSlash + 1);
-    QString combined = prefix + trimmed;
-
-    // Normalize "." and ".." path segments for non-scheme paths.
-    if (!combined.contains(QStringLiteral("://"))) {
-        const bool leadingSlash = combined.startsWith(u'/');
-        const QStringList rawParts = combined.split(u'/', Qt::SkipEmptyParts);
-        QStringList normalized;
-        for (const QString& part : rawParts) {
-            if (part == QLatin1StringView(".")) {
-                continue;
-            }
-            if (part == QLatin1StringView("..")) {
-                if (!normalized.isEmpty()) {
-                    normalized.removeLast();
-                }
-            } else {
-                normalized.append(part);
-            }
-        }
-        combined = (leadingSlash ? QStringLiteral("/") : QString{}) + normalized.join(u'/');
-    }
-    return combined;
+    return resolved.toQString();
 }
 
-QString combineLayerName(const QString& outer, const QString& inner) {
-    if (outer.isEmpty()) {
-        return inner;
-    }
-    if (inner.isEmpty()) {
-        return outer;
-    }
-    return outer + u'.' + inner;
-}
+void collectImportTargetsAndTopLevelRules(
+    const QString& cleanedCss,
+    const QString& currentSourceId,
+    const StylesheetFetcher& fetcher,
+    const QString& dialect,
+    QSet<QString>& activeImports,
+    int importDepth,
+    ParsedVssStylesheet& out) {
+    qsizetype pos = 0;
+    const qsizetype len = cleanedCss.size();
+    int sourceOrder = static_cast<int>(out.rules.size()) + 1;
 
-QStringList expandNestedSelectors(const QStringList& parentSelectors, QStringView childSelectorList) {
-    const QStringList childParts = splitTopLevel(childSelectorList, u',');
-    if (parentSelectors.isEmpty()) {
-        QStringList out;
-        for (const QString& part : childParts) {
-            const QString trimmed = part.trimmed();
-            if (!trimmed.isEmpty()) {
-                out.append(trimmed);
-            }
+    while (pos < len) {
+        while (pos < len && (cleanedCss[pos].isSpace() || cleanedCss[pos] == u';')) {
+            ++pos;
         }
-        return out;
-    }
+        if (pos >= len) {
+            break;
+        }
 
-    QStringList expanded;
-    for (const QString& parent : parentSelectors) {
-        for (const QString& rawChild : childParts) {
-            const QString child = rawChild.trimmed();
-            if (child.isEmpty()) {
+        qsizetype scan = pos;
+        int parenDepth = 0;
+        int bracketDepth = 0;
+        QChar activeQuote;
+        bool escaped = false;
+        QChar term;
+
+        while (scan < len) {
+            const QChar ch = cleanedCss[scan];
+            if (escaped) {
+                escaped = false;
+                ++scan;
                 continue;
             }
-            if (child.contains(u'&')) {
-                QString resolved = child;
-                resolved.replace(u'&', parent);
-                expanded.append(resolved);
-            } else {
-                expanded.append(parent + u' ' + child);
-            }
-        }
-    }
-    return expanded;
-}
-
-VssStatement parseSingleStatement(QStringView rawStmt) {
-    const QString trimmed = rawStmt.trimmed().toString();
-    if (trimmed.compare(QLatin1StringView("reset"), Qt::CaseInsensitive) == 0) {
-        return VssStatement::reset();
-    }
-    if (trimmed.startsWith(QLatin1StringView("--"))) {
-        const qsizetype colon = findTopLevelChar(trimmed, u':');
-        if (colon > 2) {
-            const QString name = trimmed.left(colon).trimmed();
-            const QString value = trimmed.mid(colon + 1).trimmed();
-            return VssStatement::customProperty(name, value);
-        }
-    }
-    return VssStatement::modifier(trimmed);
-}
-
-struct ParserState {
-    ParsedVssStylesheet out;
-    StylesheetFetcher fetcher;
-    QString dialect;
-    QSet<QString> activeImports;
-    int nextSourceOrder = 1;
-    int nextAnonLayer = 0;
-
-    void registerLayer(const QString& layerName) {
-        if (!layerName.isEmpty() && !out.layerOrder.contains(layerName)) {
-            out.layerOrder.append(layerName);
-        }
-    }
-
-    void parseFontFaceBlock(
-        QStringView body,
-        const QStringList& mediaConditions,
-        const QStringList& supportsConditions) {
-        FontFaceDescriptor desc;
-        bool unsafeSrc = false;
-
-        const QStringList decls = splitTopLevel(body, u';');
-        for (const QString& rawDecl : decls) {
-            const QString decl = rawDecl.trimmed();
-            if (decl.isEmpty()) {
-                continue;
-            }
-            const qsizetype colon = findTopLevelChar(decl, u':');
-            if (colon <= 0) {
-                continue;
-            }
-            const QString prop = decl.left(colon).trimmed().toLower();
-            const QString val = decl.mid(colon + 1).trimmed();
-
-            if (prop == QLatin1StringView("font-family")) {
-                desc.family = unquoteString(val);
-            } else if (prop == QLatin1StringView("src")) {
-                // Extract first url(...) if present, else unquote value.
-                QString extracted;
-                const qsizetype urlPos = val.indexOf(QLatin1StringView("url("), 0, Qt::CaseInsensitive);
-                if (urlPos >= 0) {
-                    const qsizetype close = findMatchingDelimiter(val, urlPos + 3, u'(', u')');
-                    if (close > urlPos + 3) {
-                        extracted = unquoteString(QStringView(val).mid(urlPos + 4, close - (urlPos + 4)));
-                    }
-                } else {
-                    extracted = unquoteString(val);
-                }
-                if (!isSafeVssUrl(extracted)) {
-                    unsafeSrc = true;
-                    out.diagnostics.append(Diagnostic{
-                        DiagnosticSeverity::Warning,
-                        QStringLiteral("VSS_UNSAFE_URL"),
-                        QStringLiteral("Rejected unsafe @font-face src URL '%1'.").arg(extracted),
-                        std::nullopt,
-                    });
-                } else {
-                    desc.src = extracted;
-                }
-            } else if (prop == QLatin1StringView("font-weight")) {
-                desc.weight = val;
-            } else if (prop == QLatin1StringView("font-style")) {
-                desc.style = val;
-            } else if (prop == QLatin1StringView("font-display")) {
-                desc.display = val;
-            }
-        }
-
-        if (!unsafeSrc && !desc.family.isEmpty()) {
-            out.fontFaces.append(VssFontFaceRule{std::move(desc), mediaConditions, supportsConditions});
-        }
-    }
-
-    void handleImport(
-        QStringView importArgs,
-        const QString& currentSourceId,
-        const QString& activeLayer,
-        const QStringList& mediaConditions,
-        const QStringList& supportsConditions,
-        int importDepth) {
-        const QString trimmed = importArgs.trimmed().toString();
-        if (trimmed.isEmpty()) {
-            return;
-        }
-
-        QString url;
-        qsizetype restPos = 0;
-
-        if (trimmed.startsWith(QLatin1StringView("url("), Qt::CaseInsensitive)) {
-            const qsizetype close = findMatchingDelimiter(trimmed, 3, u'(', u')');
-            if (close < 0) {
-                out.diagnostics.append(Diagnostic{
-                    DiagnosticSeverity::Warning,
-                    QStringLiteral("VSS_MALFORMED_IMPORT"),
-                    QStringLiteral("Unterminated url(...) in @import."),
-                    std::nullopt,
-                });
-                return;
-            }
-            url = unquoteString(QStringView(trimmed).mid(4, close - 4));
-            restPos = close + 1;
-        } else if (trimmed.front() == u'"' || trimmed.front() == u'\'') {
-            const QChar quote = trimmed.front();
-            qsizetype endQ = -1;
-            bool escaped = false;
-            for (qsizetype i = 1; i < trimmed.size(); ++i) {
-                if (escaped) {
-                    escaped = false;
-                    continue;
-                }
-                if (trimmed[i] == u'\\') {
+            if (!activeQuote.isNull()) {
+                if (ch == u'\\') {
                     escaped = true;
-                } else if (trimmed[i] == quote) {
-                    endQ = i;
-                    break;
-                }
-            }
-            if (endQ < 0) {
-                out.diagnostics.append(Diagnostic{
-                    DiagnosticSeverity::Warning,
-                    QStringLiteral("VSS_MALFORMED_IMPORT"),
-                    QStringLiteral("Unterminated string in @import."),
-                    std::nullopt,
-                });
-                return;
-            }
-            url = unquoteString(QStringView(trimmed).left(endQ + 1));
-            restPos = endQ + 1;
-        } else {
-            return;
-        }
-
-        if (!isSafeVssUrl(url)) {
-            out.diagnostics.append(Diagnostic{
-                DiagnosticSeverity::Warning,
-                QStringLiteral("VSS_UNSAFE_URL"),
-                QStringLiteral("Rejected unsafe @import URL '%1'.").arg(url),
-                std::nullopt,
-            });
-            return;
-        }
-
-        QString importLayer = activeLayer;
-        QStringList importMedia = mediaConditions;
-
-        QString remainder = trimmed.mid(restPos).trimmed();
-        if (remainder.startsWith(QLatin1StringView("layer("), Qt::CaseInsensitive)) {
-            const qsizetype close = findMatchingDelimiter(remainder, 5, u'(', u')');
-            if (close > 5) {
-                const QString layerArg = remainder.mid(6, close - 6).trimmed();
-                importLayer = combineLayerName(activeLayer, layerArg);
-                registerLayer(importLayer);
-                remainder = remainder.mid(close + 1).trimmed();
-            }
-        } else if (remainder == QLatin1StringView("layer")
-                   || remainder.startsWith(QLatin1StringView("layer "), Qt::CaseInsensitive)) {
-            const QString anon = QStringLiteral("__anon_layer_%1").arg(nextAnonLayer++);
-            importLayer = combineLayerName(activeLayer, anon);
-            registerLayer(importLayer);
-            remainder = remainder.mid(5).trimmed();
-        }
-
-        if (!remainder.isEmpty()) {
-            importMedia.append(remainder);
-        }
-
-        const QString resolvedUrl = resolveRelativeUrl(currentSourceId, url);
-        if (importDepth >= LocalVssParser::kMaxImportDepth) {
-            out.diagnostics.append(Diagnostic{
-                DiagnosticSeverity::Warning,
-                QStringLiteral("VSS_IMPORT_DEPTH_LIMIT"),
-                QStringLiteral("@import max depth (%1) exceeded for '%2'.")
-                    .arg(LocalVssParser::kMaxImportDepth)
-                    .arg(resolvedUrl),
-                std::nullopt,
-            });
-            return;
-        }
-
-        if (activeImports.contains(resolvedUrl)) {
-            out.diagnostics.append(Diagnostic{
-                DiagnosticSeverity::Warning,
-                QStringLiteral("VSS_IMPORT_CYCLE"),
-                QStringLiteral("Cyclic @import detected for '%1'.").arg(resolvedUrl),
-                std::nullopt,
-            });
-            return;
-        }
-
-        if (!fetcher) {
-            out.diagnostics.append(Diagnostic{
-                DiagnosticSeverity::Warning,
-                QStringLiteral("VSS_IMPORT_NO_FETCHER"),
-                QStringLiteral("No stylesheet fetcher configured to resolve @import '%1'.").arg(resolvedUrl),
-                std::nullopt,
-            });
-            return;
-        }
-
-        const auto fetched = fetcher(resolvedUrl);
-        if (!fetched.has_value()) {
-            out.diagnostics.append(Diagnostic{
-                DiagnosticSeverity::Warning,
-                QStringLiteral("VSS_IMPORT_NOT_FOUND"),
-                QStringLiteral("Failed to resolve @import '%1'.").arg(resolvedUrl),
-                std::nullopt,
-            });
-            return;
-        }
-
-        const auto ctStatus = classifyStylesheetContentType(fetched->contentType, dialect);
-        if (ctStatus == StylesheetContentTypeStatus::DialectMismatch) {
-            out.diagnostics.append(Diagnostic{
-                DiagnosticSeverity::Info,
-                QStringLiteral("VSS_DIALECT_MISMATCH"),
-                QStringLiteral("Skipping imported stylesheet '%1' with mismatched Content-Type '%2'.")
-                    .arg(resolvedUrl, fetched->contentType),
-                std::nullopt,
-            });
-            return;
-        }
-        if (ctStatus == StylesheetContentTypeStatus::Unsupported) {
-            out.diagnostics.append(Diagnostic{
-                DiagnosticSeverity::Warning,
-                QStringLiteral("VSS_UNSUPPORTED_CONTENT_TYPE"),
-                QStringLiteral("Skipping imported stylesheet '%1' with unsupported Content-Type '%2'.")
-                    .arg(resolvedUrl, fetched->contentType),
-                std::nullopt,
-            });
-            return;
-        }
-
-        activeImports.insert(resolvedUrl);
-        const QString stripped = LocalVssParser::stripCommentsAndBom(fetched->content);
-        parseBlock(
-            stripped,
-            resolvedUrl,
-            {},
-            importLayer,
-            importMedia,
-            supportsConditions,
-            importDepth + 1,
-            0);
-        activeImports.remove(resolvedUrl);
-    }
-
-    void flushStatements(
-        const QStringList& parentSelectors,
-        const QString& activeLayer,
-        const QStringList& mediaConditions,
-        const QStringList& supportsConditions,
-        QVector<VssStatement>& pendingStatements) {
-        if (pendingStatements.isEmpty() || parentSelectors.isEmpty()) {
-            pendingStatements.clear();
-            return;
-        }
-        const int order = nextSourceOrder++;
-        for (const QString& selText : parentSelectors) {
-            const auto parsedSel = LocalVssParser::parseSelector(selText);
-            if (!parsedSel.has_value()) {
-                out.diagnostics.append(Diagnostic{
-                    DiagnosticSeverity::Warning,
-                    QStringLiteral("VSS_INVALID_SELECTOR"),
-                    QStringLiteral("Invalid selector '%1'.").arg(selText),
-                    std::nullopt,
-                });
-                continue;
-            }
-            VssRule rule;
-            rule.selector = *parsedSel;
-            rule.layerName = activeLayer;
-            rule.mediaConditions = mediaConditions;
-            rule.supportsConditions = supportsConditions;
-            rule.statements = pendingStatements;
-            rule.sourceOrder = order;
-            out.rules.append(std::move(rule));
-        }
-        pendingStatements.clear();
-    }
-
-    void parseBlock(
-        QStringView block,
-        const QString& currentSourceId,
-        const QStringList& parentSelectors,
-        const QString& activeLayer,
-        const QStringList& mediaConditions,
-        const QStringList& supportsConditions,
-        int importDepth,
-        int nestingDepth) {
-        QVector<VssStatement> pendingStatements;
-        qsizetype pos = 0;
-        const qsizetype len = block.size();
-
-        while (pos < len) {
-            while (pos < len && (block[pos].isSpace() || block[pos] == u';')) {
-                ++pos;
-            }
-            if (pos >= len) {
-                break;
-            }
-
-            // Scan until top-level ';' or '{'
-            qsizetype scan = pos;
-            int parenDepth = 0;
-            int bracketDepth = 0;
-            QChar activeQuote;
-            bool escaped = false;
-            QChar terminator;
-
-            while (scan < len) {
-                const QChar ch = block[scan];
-                if (escaped) {
-                    escaped = false;
-                    ++scan;
-                    continue;
-                }
-                if (!activeQuote.isNull()) {
-                    if (ch == u'\\') {
-                        escaped = true;
-                    } else if (ch == activeQuote) {
-                        activeQuote = QChar();
-                    }
-                    ++scan;
-                    continue;
-                }
-                if (ch == u'"' || ch == u'\'') {
-                    activeQuote = ch;
-                    ++scan;
-                    continue;
-                }
-                if (ch == u'(') {
-                    ++parenDepth;
-                } else if (ch == u')') {
-                    if (parenDepth > 0) {
-                        --parenDepth;
-                    }
-                } else if (ch == u'[') {
-                    ++bracketDepth;
-                } else if (ch == u']') {
-                    if (bracketDepth > 0) {
-                        --bracketDepth;
-                    }
-                } else if ((ch == u';' || ch == u'{') && parenDepth == 0 && bracketDepth == 0) {
-                    terminator = ch;
-                    break;
+                } else if (ch == activeQuote) {
+                    activeQuote = QChar();
                 }
                 ++scan;
-            }
-
-            const QString prelude = block.mid(pos, scan - pos).trimmed().toString();
-            if (prelude.isEmpty()) {
-                if (terminator == u'{') {
-                    const qsizetype close = findMatchingDelimiter(block, scan, u'{', u'}');
-                    pos = (close < 0) ? len : (close + 1);
-                } else {
-                    pos = scan + 1;
-                }
                 continue;
             }
-
-            if (terminator == u'{') {
-                const qsizetype closeBrace = findMatchingDelimiter(block, scan, u'{', u'}');
-                if (closeBrace < 0) {
-                    out.diagnostics.append(Diagnostic{
-                        DiagnosticSeverity::Warning,
-                        QStringLiteral("VSS_UNTERMINATED_BLOCK"),
-                        QStringLiteral("Unterminated '{' block for '%1'.").arg(prelude),
-                        std::nullopt,
-                    });
-                    break;
-                }
-                const QStringView innerBlock = block.mid(scan + 1, closeBrace - scan - 1);
-                pos = closeBrace + 1;
-
-                // Flush any statements seen before nested block so cascade order is preserved.
-                flushStatements(parentSelectors, activeLayer, mediaConditions, supportsConditions, pendingStatements);
-
-                if (prelude.startsWith(u'@')) {
-                    const QString lowered = prelude.toLower();
-                    if (lowered.startsWith(QLatin1StringView("@media"))) {
-                        const QString query = prelude.mid(6).trimmed();
-                        QStringList nextMedia = mediaConditions;
-                        if (!query.isEmpty()) {
-                            nextMedia.append(query);
-                        }
-                        parseBlock(
-                            innerBlock,
-                            currentSourceId,
-                            parentSelectors,
-                            activeLayer,
-                            nextMedia,
-                            supportsConditions,
-                            importDepth,
-                            nestingDepth);
-                    } else if (lowered.startsWith(QLatin1StringView("@supports"))) {
-                        const QString query = prelude.mid(9).trimmed();
-                        QStringList nextSupports = supportsConditions;
-                        if (!query.isEmpty()) {
-                            nextSupports.append(query);
-                        }
-                        parseBlock(
-                            innerBlock,
-                            currentSourceId,
-                            parentSelectors,
-                            activeLayer,
-                            mediaConditions,
-                            nextSupports,
-                            importDepth,
-                            nestingDepth);
-                    } else if (lowered.startsWith(QLatin1StringView("@layer"))) {
-                        QString layerArg = prelude.mid(6).trimmed();
-                        if (layerArg.isEmpty()) {
-                            layerArg = QStringLiteral("__anon_layer_%1").arg(nextAnonLayer++);
-                        }
-                        const QString fullLayer = combineLayerName(activeLayer, layerArg);
-                        registerLayer(fullLayer);
-                        parseBlock(
-                            innerBlock,
-                            currentSourceId,
-                            parentSelectors,
-                            fullLayer,
-                            mediaConditions,
-                            supportsConditions,
-                            importDepth,
-                            nestingDepth);
-                    } else if (lowered == QLatin1StringView("@font-face")) {
-                        parseFontFaceBlock(innerBlock, mediaConditions, supportsConditions);
-                    } else {
-                        out.diagnostics.append(Diagnostic{
-                            DiagnosticSeverity::Info,
-                            QStringLiteral("VSS_UNKNOWN_AT_RULE"),
-                            QStringLiteral("Ignoring unrecognized at-rule '%1'.").arg(prelude),
-                            std::nullopt,
-                        });
-                    }
-                } else {
-                    const int nextNesting = parentSelectors.isEmpty() ? 0 : (nestingDepth + 1);
-                    if (nextNesting > LocalVssParser::kMaxNestingDepth) {
-                        out.diagnostics.append(Diagnostic{
-                            DiagnosticSeverity::Warning,
-                            QStringLiteral("VSS_NESTING_DEPTH_LIMIT"),
-                            QStringLiteral("CSS nesting max depth (%1) exceeded at '%2'.")
-                                .arg(LocalVssParser::kMaxNestingDepth)
-                                .arg(prelude),
-                            std::nullopt,
-                        });
-                        continue;
-                    }
-                    const QStringList selectors = expandNestedSelectors(parentSelectors, prelude);
-                    parseBlock(
-                        innerBlock,
-                        currentSourceId,
-                        selectors,
-                        activeLayer,
-                        mediaConditions,
-                        supportsConditions,
-                        importDepth,
-                        nextNesting);
-                }
-            } else {
-                // Statement terminated by ';' or end of block.
-                pos = (scan < len) ? (scan + 1) : len;
-
-                if (prelude.startsWith(u'@')) {
-                    const QString lowered = prelude.toLower();
-                    if (lowered.startsWith(QLatin1StringView("@import"))) {
-                        handleImport(
-                            QStringView(prelude).mid(7),
-                            currentSourceId,
-                            activeLayer,
-                            mediaConditions,
-                            supportsConditions,
-                            importDepth);
-                    } else if (lowered.startsWith(QLatin1StringView("@layer"))) {
-                        const QStringList names = splitTopLevel(QStringView(prelude).mid(6), u',');
-                        for (const QString& rawName : names) {
-                            const QString trimmedName = rawName.trimmed();
-                            if (!trimmedName.isEmpty()) {
-                                registerLayer(combineLayerName(activeLayer, trimmedName));
-                            }
-                        }
-                    } else {
-                        out.diagnostics.append(Diagnostic{
-                            DiagnosticSeverity::Info,
-                            QStringLiteral("VSS_UNKNOWN_AT_RULE"),
-                            QStringLiteral("Ignoring unrecognized at-rule statement '%1'.").arg(prelude),
-                            std::nullopt,
-                        });
-                    }
-                } else if (!parentSelectors.isEmpty()) {
-                    pendingStatements.append(parseSingleStatement(prelude));
-                }
+            if (ch == u'"' || ch == u'\'') {
+                activeQuote = ch;
+                ++scan;
+                continue;
             }
-        }
-
-        flushStatements(parentSelectors, activeLayer, mediaConditions, supportsConditions, pendingStatements);
-    }
-};
-
-struct IndexedNode {
-    const SubtreeNode* node = nullptr;
-    int parentIndex = -1;
-    int elementSiblingIndex = 0;
-    int elementSiblingCount = 0;
-    int prevElementSibling = -1;
-    QVector<int> children;
-};
-
-struct IndexedTree {
-    QVector<IndexedNode> nodes;
-
-    static IndexedTree build(const SubtreeNode& root) {
-        IndexedTree tree;
-        tree.addNode(root, -1, 1, 1, -1);
-        return tree;
-    }
-
-private:
-    int addNode(
-        const SubtreeNode& node,
-        int parentIndex,
-        int elemSiblingIdx,
-        int elemSiblingCount,
-        int prevElemSibling) {
-        const int myIndex = static_cast<int>(nodes.size());
-        IndexedNode entry;
-        entry.node = &node;
-        entry.parentIndex = parentIndex;
-        entry.elementSiblingIndex = elemSiblingIdx;
-        entry.elementSiblingCount = elemSiblingCount;
-        entry.prevElementSibling = prevElemSibling;
-        nodes.append(entry);
-
-        if (parentIndex >= 0) {
-            nodes[parentIndex].children.append(myIndex);
-        }
-
-        int totalElementChildren = 0;
-        for (const auto& child : node.children) {
-            if (child.kind == NodeKind::Element) {
-                ++totalElementChildren;
-            }
-        }
-
-        int currentElemOrdinal = 0;
-        int lastElemChildIndex = -1;
-        for (const auto& child : node.children) {
-            if (child.kind == NodeKind::Element) {
-                ++currentElemOrdinal;
-                const int childIdx = addNode(
-                    child,
-                    myIndex,
-                    currentElemOrdinal,
-                    totalElementChildren,
-                    lastElemChildIndex);
-                lastElemChildIndex = childIdx;
-            } else {
-                addNode(child, myIndex, 0, 0, -1);
-            }
-        }
-
-        return myIndex;
-    }
-};
-
-bool isBooleanAttrTrue(const SubtreeNode& node, QStringView attrName) {
-    const auto val = node.attribute(attrName);
-    if (!val.has_value()) {
-        return false;
-    }
-    const QString lowered = val->trimmed().toLower();
-    return lowered.isEmpty()
-        || lowered == QLatin1StringView("true")
-        || lowered == attrName.toString().toLower()
-        || lowered == QLatin1StringView("1");
-}
-
-bool matchesAttr(const SubtreeNode& node, const VssAttrMatcher& matcher) {
-    const auto attrVal = node.attribute(matcher.name);
-    if (!attrVal.has_value()) {
-        return false;
-    }
-    switch (matcher.op) {
-    case VssAttrMatcher::Op::Exists:
-        return true;
-    case VssAttrMatcher::Op::Equals:
-        return *attrVal == matcher.value;
-    case VssAttrMatcher::Op::Prefix:
-        return !matcher.value.isEmpty() && attrVal->startsWith(matcher.value, Qt::CaseSensitive);
-    case VssAttrMatcher::Op::Suffix:
-        return !matcher.value.isEmpty() && attrVal->endsWith(matcher.value, Qt::CaseSensitive);
-    case VssAttrMatcher::Op::Substring:
-        return !matcher.value.isEmpty() && attrVal->contains(matcher.value, Qt::CaseSensitive);
-    case VssAttrMatcher::Op::Word: {
-        if (matcher.value.isEmpty()) {
-            return false;
-        }
-        static const QRegularExpression kWs(QStringLiteral("\\s+"));
-        return attrVal->trimmed().split(kWs, Qt::SkipEmptyParts)
-            .contains(matcher.value, Qt::CaseSensitive);
-    }
-    case VssAttrMatcher::Op::DashPrefix:
-        return *attrVal == matcher.value || attrVal->startsWith(matcher.value + u'-', Qt::CaseSensitive);
-    }
-    return false;
-}
-
-bool matchesPseudo(
-    const IndexedTree& tree,
-    int nodeIndex,
-    const VssPseudoClass& pc,
-    const VssEvalState& state) {
-    const IndexedNode& entry = tree.nodes[nodeIndex];
-    const SubtreeNode& node = *entry.node;
-
-    switch (pc.kind) {
-    case VssPseudoClass::Kind::Root:
-        return entry.parentIndex < 0;
-    case VssPseudoClass::Kind::Focus:
-        return (state.focusedNodeId.has_value() && *state.focusedNodeId == node.id)
-            || isBooleanAttrTrue(node, u"focused")
-            || isBooleanAttrTrue(node, u"data-focus");
-    case VssPseudoClass::Kind::Hover:
-        return state.hoveredNodeIds.contains(node.id)
-            || isBooleanAttrTrue(node, u"hovered")
-            || isBooleanAttrTrue(node, u"data-hover");
-    case VssPseudoClass::Kind::Active:
-        return state.activeNodeIds.contains(node.id)
-            || isBooleanAttrTrue(node, u"active")
-            || isBooleanAttrTrue(node, u"data-active");
-    case VssPseudoClass::Kind::Disabled: {
-        if (isBooleanAttrTrue(node, u"disabled")) {
-            return true;
-        }
-        const auto enabled = node.attribute(u"enabled");
-        return enabled.has_value() && enabled->trimmed().toLower() == QLatin1StringView("false");
-    }
-    case VssPseudoClass::Kind::Checked:
-        return isBooleanAttrTrue(node, u"checked");
-    case VssPseudoClass::Kind::FirstChild:
-        return entry.elementSiblingIndex == 1;
-    case VssPseudoClass::Kind::LastChild:
-        return entry.elementSiblingIndex > 0 && entry.elementSiblingIndex == entry.elementSiblingCount;
-    case VssPseudoClass::Kind::NthChild:
-        return entry.elementSiblingIndex > 0 && pc.nth.matches(entry.elementSiblingIndex);
-    }
-    return false;
-}
-
-bool matchesCompound(
-    const IndexedTree& tree,
-    int nodeIndex,
-    const VssCompoundSelector& compound,
-    const VssEvalState& state) {
-    const SubtreeNode& node = *tree.nodes[nodeIndex].node;
-    if (node.kind != NodeKind::Element) {
-        return false;
-    }
-
-    if (!compound.universal && !compound.tag.isEmpty()) {
-        if (node.tag != compound.tag) {
-            return false;
-        }
-    }
-
-    if (!compound.ids.isEmpty()) {
-        const auto idAttr = node.attribute(u"id");
-        if (!idAttr.has_value()) {
-            return false;
-        }
-        for (const QString& reqId : compound.ids) {
-            if (*idAttr != reqId) {
-                return false;
-            }
-        }
-    }
-
-    if (!compound.classes.isEmpty()) {
-        const QStringList classes = node.classList();
-        for (const QString& reqCls : compound.classes) {
-            if (!classes.contains(reqCls, Qt::CaseSensitive)) {
-                return false;
-            }
-        }
-    }
-
-    for (const auto& attr : compound.attributes) {
-        if (!matchesAttr(node, attr)) {
-            return false;
-        }
-    }
-
-    for (const auto& pc : compound.pseudoClasses) {
-        if (!matchesPseudo(tree, nodeIndex, pc, state)) {
-            return false;
-        }
-    }
-
-    return true;
-}
-
-bool matchesComplexAt(
-    const IndexedTree& tree,
-    int nodeIndex,
-    const VssComplexSelector& selector,
-    qsizetype compoundIdx,
-    const VssEvalState& state) {
-    if (nodeIndex < 0 || !matchesCompound(tree, nodeIndex, selector.compounds[compoundIdx], state)) {
-        return false;
-    }
-    if (compoundIdx == 0) {
-        return true;
-    }
-
-    const VssCombinator comb = selector.combinators[compoundIdx - 1];
-    switch (comb) {
-    case VssCombinator::Child:
-        return matchesComplexAt(tree, tree.nodes[nodeIndex].parentIndex, selector, compoundIdx - 1, state);
-    case VssCombinator::Descendant: {
-        int ancestor = tree.nodes[nodeIndex].parentIndex;
-        while (ancestor >= 0) {
-            if (matchesComplexAt(tree, ancestor, selector, compoundIdx - 1, state)) {
-                return true;
-            }
-            ancestor = tree.nodes[ancestor].parentIndex;
-        }
-        return false;
-    }
-    case VssCombinator::NextSibling:
-        return matchesComplexAt(tree, tree.nodes[nodeIndex].prevElementSibling, selector, compoundIdx - 1, state);
-    case VssCombinator::SubsequentSibling: {
-        int prev = tree.nodes[nodeIndex].prevElementSibling;
-        while (prev >= 0) {
-            if (matchesComplexAt(tree, prev, selector, compoundIdx - 1, state)) {
-                return true;
-            }
-            prev = tree.nodes[prev].prevElementSibling;
-        }
-        return false;
-    }
-    }
-    return false;
-}
-
-bool matchesComplexSelector(
-    const IndexedTree& tree,
-    int nodeIndex,
-    const VssComplexSelector& selector,
-    const VssEvalState& state) {
-    if (selector.compounds.isEmpty()) {
-        return false;
-    }
-    return matchesComplexAt(tree, nodeIndex, selector, selector.compounds.size() - 1, state);
-}
-
-struct ExpansionContext {
-    const QMap<QString, QString>& customProps;
-    const QMap<QString, QString>& nodeAttrs;
-    NodeId nodeId = kInvalidNodeId;
-    QVector<Diagnostic>& diagnostics;
-    QSet<QString> activeVars;
-    qsizetype bytesRemaining = LocalVssEngine::kMaxVarExpansionBytes;
-    int stepsRemaining = LocalVssEngine::kMaxVarExpansionSteps;
-    bool limitHit = false;
-    bool depthDiagnosticEmitted = false;
-    bool sizeDiagnosticEmitted = false;
-};
-
-QString expandValueFunctions(
-    QStringView input,
-    ExpansionContext& ctx,
-    int depth,
-    bool& cycleDetected) {
-    if (ctx.limitHit) {
-        return {};
-    }
-    if (depth > LocalVssEngine::kMaxVarExpansionDepth) {
-        ctx.limitHit = true;
-        if (!ctx.depthDiagnosticEmitted) {
-            ctx.depthDiagnosticEmitted = true;
-            ctx.diagnostics.append(Diagnostic{
-                DiagnosticSeverity::Warning,
-                QStringLiteral("VSS_VAR_DEPTH_LIMIT"),
-                QStringLiteral("var()/attr() expansion depth limit (%1) exceeded.")
-                    .arg(LocalVssEngine::kMaxVarExpansionDepth),
-                ctx.nodeId,
-            });
-        }
-        return {};
-    }
-
-    QString out;
-    out.reserve(std::min<qsizetype>(input.size(), ctx.bytesRemaining));
-
-    auto appendBounded = [&](QStringView chunk) -> bool {
-        if (chunk.size() > ctx.bytesRemaining) {
-            out.append(chunk.left(ctx.bytesRemaining));
-            ctx.bytesRemaining = 0;
-            ctx.limitHit = true;
-            if (!ctx.sizeDiagnosticEmitted) {
-                ctx.sizeDiagnosticEmitted = true;
-                ctx.diagnostics.append(Diagnostic{
-                    DiagnosticSeverity::Warning,
-                    QStringLiteral("VSS_VAR_SIZE_LIMIT"),
-                    QStringLiteral("var()/attr() expansion byte cap (%1) exceeded.")
-                        .arg(LocalVssEngine::kMaxVarExpansionBytes),
-                    ctx.nodeId,
-                });
-            }
-            return false;
-        }
-        out.append(chunk);
-        ctx.bytesRemaining -= chunk.size();
-        return true;
-    };
-
-    qsizetype i = 0;
-    const qsizetype len = input.size();
-    while (i < len && !ctx.limitHit) {
-        // Check for var( or attr( NOT preceded by an identifier character.
-        const bool boundary = (i == 0 || !isIdentChar(input[i - 1]));
-        const bool isVar = boundary && (i + 4 <= len)
-            && input.mid(i, 4).compare(QLatin1StringView("var("), Qt::CaseInsensitive) == 0;
-        const bool isAttr = !isVar && boundary && (i + 5 <= len)
-            && input.mid(i, 5).compare(QLatin1StringView("attr("), Qt::CaseInsensitive) == 0;
-
-        if (!isVar && !isAttr) {
-            if (!appendBounded(input.mid(i, 1))) {
+            if (ch == u'(') {
+                ++parenDepth;
+            } else if (ch == u')' && parenDepth > 0) {
+                --parenDepth;
+            } else if (ch == u'[') {
+                ++bracketDepth;
+            } else if (ch == u']' && bracketDepth > 0) {
+                --bracketDepth;
+            } else if ((ch == u';' || ch == u'{') && parenDepth == 0 && bracketDepth == 0) {
+                term = ch;
                 break;
             }
-            ++i;
+            ++scan;
+        }
+
+        const QString prelude = cleanedCss.mid(pos, scan - pos).trimmed();
+        if (term == u'{') {
+            const qsizetype close = findMatchingDelimiter(cleanedCss, scan, u'{', u'}');
+            pos = (close < 0) ? len : (close + 1);
+            if (!prelude.isEmpty() && !prelude.startsWith(u'@')) {
+                const QStringList selParts = prelude.split(u',', Qt::SkipEmptyParts);
+                for (const QString& rawSel : selParts) {
+                    if (auto parsedSel = LocalVssParser::parseSelector(rawSel); parsedSel.has_value()) {
+                        VssRule rule;
+                        rule.selector = std::move(*parsedSel);
+                        rule.sourceOrder = sourceOrder++;
+                        out.rules.append(std::move(rule));
+                    }
+                }
+            }
             continue;
         }
 
-        const qsizetype openParen = isVar ? (i + 3) : (i + 4);
-        const qsizetype closeParen = findMatchingDelimiter(input, openParen, u'(', u')');
-        if (closeParen < 0) {
-            if (!appendBounded(input.mid(i))) {
-                break;
-            }
-            break;
+        pos = (scan < len) ? (scan + 1) : len;
+        if (!prelude.startsWith(QLatin1StringView("@import"), Qt::CaseInsensitive)) {
+            continue;
         }
 
-        if (ctx.stepsRemaining <= 0) {
-            ctx.limitHit = true;
-            if (!ctx.sizeDiagnosticEmitted) {
-                ctx.sizeDiagnosticEmitted = true;
-                ctx.diagnostics.append(Diagnostic{
-                    DiagnosticSeverity::Warning,
-                    QStringLiteral("VSS_VAR_SIZE_LIMIT"),
-                    QStringLiteral("var()/attr() expansion step limit (%1) exceeded.")
-                        .arg(LocalVssEngine::kMaxVarExpansionSteps),
-                    ctx.nodeId,
-                });
+        const QString args = prelude.mid(7).trimmed();
+        QString rawUrl;
+        if (args.startsWith(QLatin1StringView("url("), Qt::CaseInsensitive)) {
+            const qsizetype close = findMatchingDelimiter(args, 3, u'(', u')');
+            if (close > 3) {
+                rawUrl = unquoteString(QStringView(args).mid(4, close - 4));
             }
-            break;
-        }
-        --ctx.stepsRemaining;
-
-        const QStringView argsView = input.mid(openParen + 1, closeParen - openParen - 1);
-        const qsizetype comma = findTopLevelChar(argsView, u',');
-        const QString firstArg = (comma < 0 ? argsView : argsView.left(comma)).trimmed().toString();
-        const std::optional<QStringView> fallback = (comma < 0)
-            ? std::nullopt
-            : std::optional<QStringView>(argsView.mid(comma + 1).trimmed());
-
-        if (isVar) {
-            if (ctx.activeVars.contains(firstArg)) {
-                ctx.diagnostics.append(Diagnostic{
-                    DiagnosticSeverity::Warning,
-                    QStringLiteral("VSS_VAR_CYCLE"),
-                    QStringLiteral("Cyclic custom property reference detected for '%1'.").arg(firstArg),
-                    ctx.nodeId,
-                });
-                if (fallback.has_value()) {
-                    bool fbCycle = false;
-                    const QString expandedFallback = expandValueFunctions(*fallback, ctx, depth + 1, fbCycle);
-                    if (fbCycle) {
-                        cycleDetected = true;
-                    }
-                    if (!appendBounded(expandedFallback)) {
-                        break;
-                    }
-                } else {
-                    cycleDetected = true;
+        } else if (!args.isEmpty() && (args.front() == u'"' || args.front() == u'\'')) {
+            const QChar quote = args.front();
+            qsizetype endQ = -1;
+            bool qEsc = false;
+            for (qsizetype k = 1; k < args.size(); ++k) {
+                if (qEsc) {
+                    qEsc = false;
+                    continue;
                 }
-            } else if (const auto it = ctx.customProps.find(firstArg); it != ctx.customProps.end()) {
-                ctx.activeVars.insert(firstArg);
-                bool innerCycle = false;
-                const QString expandedVal = expandValueFunctions(it.value(), ctx, depth + 1, innerCycle);
-                ctx.activeVars.remove(firstArg);
-                if (innerCycle) {
-                    if (fallback.has_value()) {
-                        bool fbCycle = false;
-                        const QString expandedFallback = expandValueFunctions(*fallback, ctx, depth + 1, fbCycle);
-                        if (fbCycle) {
-                            cycleDetected = true;
-                        }
-                        if (!appendBounded(expandedFallback)) {
-                            break;
-                        }
-                    } else {
-                        cycleDetected = true;
-                    }
-                } else if (!appendBounded(expandedVal)) {
-                    break;
-                }
-            } else if (fallback.has_value()) {
-                bool fbCycle = false;
-                const QString expandedFallback = expandValueFunctions(*fallback, ctx, depth + 1, fbCycle);
-                if (fbCycle) {
-                    cycleDetected = true;
-                }
-                if (!appendBounded(expandedFallback)) {
+                if (args[k] == u'\\') {
+                    qEsc = true;
+                } else if (args[k] == quote) {
+                    endQ = k;
                     break;
                 }
             }
-        } else {
-            // attr(name[, fallback])
-            if (const auto it = ctx.nodeAttrs.find(firstArg); it != ctx.nodeAttrs.end()) {
-                if (!appendBounded(it.value())) {
-                    break;
-                }
-            } else if (fallback.has_value()) {
-                bool fbCycle = false;
-                const QString expandedFallback = expandValueFunctions(*fallback, ctx, depth + 1, fbCycle);
-                if (fbCycle) {
-                    cycleDetected = true;
-                }
-                if (!appendBounded(expandedFallback)) {
-                    break;
-                }
+            if (endQ > 0) {
+                rawUrl = unquoteString(QStringView(args).left(endQ + 1));
             }
         }
 
-        i = closeParen + 1;
+        if (rawUrl.isEmpty() || !fetcher) {
+            continue;
+        }
+        const auto resolvedUrl = resolveUrlViaCrane(rawUrl, currentSourceId, false);
+        if (!resolvedUrl.has_value()) {
+            continue; // Crane's own parser emits VSS_UNSAFE_URL.
+        }
+        if (importDepth >= LocalVssParser::kMaxImportDepth || activeImports.contains(*resolvedUrl)) {
+            continue; // Crane's StylesheetCompiler emits depth/cycle diagnostics.
+        }
+
+        const auto fetched = fetcher(*resolvedUrl);
+        if (!fetched.has_value()) {
+            continue;
+        }
+        if (classifyStylesheetContentType(fetched->contentType, dialect) != StylesheetContentTypeStatus::Accepted) {
+            out.fetchedRegistry.insert(*resolvedUrl, *fetched);
+            continue;
+        }
+
+        out.fetchedRegistry.insert(*resolvedUrl, *fetched);
+        activeImports.insert(*resolvedUrl);
+        const QString childClean = LocalVssParser::stripCommentsAndBom(fetched->content);
+        collectImportTargetsAndTopLevelRules(
+            childClean,
+            *resolvedUrl,
+            fetcher,
+            dialect,
+            activeImports,
+            importDepth + 1,
+            out);
+        activeImports.remove(*resolvedUrl);
+    }
+}
+
+void collectPreOrderElements(const SubtreeNode& node, QVector<const SubtreeNode*>& out) {
+    if (node.kind == NodeKind::Element) {
+        out.append(&node);
+    }
+    for (const auto& child : node.children) {
+        collectPreOrderElements(child, out);
+    }
+}
+
+void normalizeWireInlineStyleAttrCalls(detail::WireSubtreeNode& node) {
+    for (auto& kv : node.attributes) {
+        if (kv.key == QLatin1StringView("style")
+            && kv.value.contains(QLatin1StringView("attr("), Qt::CaseInsensitive)) {
+            kv.value = detail::normalizeUntypedVssAttrCalls(kv.value);
+        }
+    }
+    for (auto& child : node.children) {
+        normalizeWireInlineStyleAttrCalls(child);
+    }
+}
+
+// Crane-mock recovers cyclic custom properties silently when a `var(--a, fallback)` succeeds.
+// Detect cycles across custom-property definitions so `VSS_VAR_CYCLE` diagnostics stay visible.
+std::optional<QString> findCyclicCustomProperty(const QStringList& cssSources) {
+    static const QRegularExpression kDeclRe(
+        QStringLiteral("(--[A-Za-z0-9_-]+)\\s*:\\s*([^;{}]+)"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression kVarRefRe(
+        QStringLiteral("var\\(\\s*(--[A-Za-z0-9_-]+)"),
+        QRegularExpression::CaseInsensitiveOption);
+
+    QHash<QString, QSet<QString>> deps;
+    for (const QString& css : cssSources) {
+        auto it = kDeclRe.globalMatch(css);
+        while (it.hasNext()) {
+            const auto match = it.next();
+            const QString prop = match.captured(1);
+            const QString rhs = match.captured(2);
+            auto refIt = kVarRefRe.globalMatch(rhs);
+            while (refIt.hasNext()) {
+                deps[prop].insert(refIt.next().captured(1));
+            }
+        }
     }
 
-    return out;
+    QHash<QString, int> color; // 0=unvisited, 1=visiting, 2=done
+    std::optional<QString> cycleProp;
+    std::function<bool(const QString&)> dfs = [&](const QString& node) -> bool {
+        color.insert(node, 1);
+        const auto it = deps.constFind(node);
+        if (it != deps.cend()) {
+            for (const QString& next : it.value()) {
+                const int st = color.value(next, 0);
+                if (st == 1) {
+                    cycleProp = next;
+                    return true;
+                }
+                if (st == 0 && dfs(next)) {
+                    return true;
+                }
+            }
+        }
+        color.insert(node, 2);
+        return false;
+    };
+
+    for (auto it = deps.cbegin(); it != deps.cend(); ++it) {
+        if (color.value(it.key(), 0) == 0 && dfs(it.key())) {
+            return cycleProp;
+        }
+    }
+    return std::nullopt;
+}
+
+bool runCraneVssResolve(
+    const detail::WireVssResolveRequest& req,
+    const DialectCapabilities* caps,
+    detail::WireVssResolveResult& out) {
+    detail::WireEncoder enc;
+    enc.writeVssResolveRequest(req);
+
+    detail::OwnedCraneBytes wireOut;
+    const crane_supports_probe_fn probeFn = (caps != nullptr) ? &detail::craneSupportsProbeTrampoline : nullptr;
+    void* probeCtx = const_cast<DialectCapabilities*>(caps);
+
+    const crane_mock_status status = crane_vss_resolve(
+        enc.view(),
+        probeFn,
+        probeCtx,
+        wireOut.outPtr());
+    if (status != CRANE_MOCK_OK) {
+        return false;
+    }
+
+    detail::WireDecoder dec(wireOut.view());
+    return dec.readVssResolveResult(out);
 }
 
 } // namespace
+
+namespace detail {
+
+bool craneSupportsProbeTrampoline(void* ctx, crane_bytes_t modifierStatement) {
+    if (ctx == nullptr) {
+        return false;
+    }
+    const auto* caps = static_cast<const DialectCapabilities*>(ctx);
+    return caps->evaluateSupports(fromCraneBytes(modifierStatement));
+}
+
+} // namespace detail
 
 StylesheetContentTypeStatus classifyStylesheetContentType(QStringView contentType, QStringView dialect) {
     QString base = contentType.toString();
@@ -1787,36 +661,7 @@ StylesheetContentTypeStatus classifyStylesheetContentType(QStringView contentTyp
 }
 
 bool isSafeVssUrl(QStringView url) {
-    QString cleaned;
-    cleaned.reserve(url.size());
-    for (QChar ch : url) {
-        const ushort u = ch.unicode();
-        if (u <= 0x20 || u == 0x7F) {
-            continue;
-        }
-        cleaned.append(ch.toLower());
-    }
-    if (cleaned.isEmpty()) {
-        return false;
-    }
-
-    const qsizetype colon = cleaned.indexOf(u':');
-    if (colon > 0) {
-        bool validScheme = cleaned[0].isLetter();
-        for (qsizetype i = 1; i < colon && validScheme; ++i) {
-            const QChar ch = cleaned[i];
-            validScheme = ch.isLetterOrNumber() || ch == u'+' || ch == u'-' || ch == u'.';
-        }
-        if (validScheme) {
-            const QString scheme = cleaned.left(colon);
-            if (scheme == QLatin1StringView("javascript")
-                || scheme == QLatin1StringView("vbscript")
-                || scheme == QLatin1StringView("file")) {
-                return false;
-            }
-        }
-    }
-    return true;
+    return resolveUrlViaCrane(url.toString(), {}, true).has_value();
 }
 
 DialectCapabilities::DialectCapabilities(QString dialect)
@@ -1999,62 +844,76 @@ bool VssNthFormula::matches(int oneBasedIndex) const {
 }
 
 QString LocalVssParser::stripCommentsAndBom(QStringView source) {
-    qsizetype start = 0;
-    if (!source.isEmpty() && source.front() == QChar(0xFEFF)) {
-        start = 1;
+    const QByteArray utf8 = source.toUtf8();
+    detail::OwnedCraneBytes cleanOut;
+    if (crane_vss_strip_comments(detail::asCraneBytes(utf8), cleanOut.outPtr()) != CRANE_MOCK_OK) {
+        return {};
+    }
+
+    const QString zigClean = cleanOut.toQString();
+    if (!source.contains(QLatin1StringView("/*"))) {
+        return zigClean;
+    }
+
+    // Crane-mock replaces every `/* ... */` with a single `' '`. Preserve that space only
+    // when both adjacent non-comment characters are identifier chars (`4px/*sep*/8px` -> `4px 8px`),
+    // while keeping `Button/*no-space*/.primary` -> `Button.primary`.
+    QStringView src = source;
+    if (!src.isEmpty() && src.front() == QChar(0xFEFF)) {
+        src = src.mid(1);
     }
 
     QString out;
-    out.reserve(source.size() - start);
-
+    out.reserve(zigClean.size());
+    qsizetype si = 0;
+    qsizetype zi = 0;
     QChar activeQuote;
     bool escaped = false;
-    qsizetype i = start;
-    const qsizetype len = source.size();
 
-    while (i < len) {
-        const QChar ch = source[i];
+    while (si < src.size() && zi < zigClean.size()) {
+        const QChar ch = src[si];
         if (escaped) {
-            out.append(ch);
+            out.append(zigClean[zi++]);
             escaped = false;
-            ++i;
+            ++si;
             continue;
         }
         if (!activeQuote.isNull()) {
-            out.append(ch);
+            out.append(zigClean[zi++]);
             if (ch == u'\\') {
                 escaped = true;
             } else if (ch == activeQuote) {
                 activeQuote = QChar();
             }
-            ++i;
+            ++si;
             continue;
         }
         if (ch == u'"' || ch == u'\'') {
             activeQuote = ch;
-            out.append(ch);
-            ++i;
+            out.append(zigClean[zi++]);
+            ++si;
             continue;
         }
-        if (ch == u'/' && i + 1 < len && source[i + 1] == u'*') {
-            qsizetype end = i + 2;
-            while (end + 1 < len && !(source[end] == u'*' && source[end + 1] == u'/')) {
+        if (ch == u'/' && si + 1 < src.size() && src[si + 1] == u'*') {
+            qsizetype end = si + 2;
+            while (end + 1 < src.size() && !(src[end] == u'*' && src[end + 1] == u'/')) {
                 ++end;
             }
-            const qsizetype afterComment = (end + 1 < len) ? (end + 2) : len;
-            // Preserve token separation when both surrounding chars are identifier/number chars.
-            if (!out.isEmpty() && afterComment < len
-                && isIdentChar(out.back()) && isIdentChar(source[afterComment])) {
-                out.append(u' ');
+            const qsizetype after = (end + 1 < src.size()) ? (end + 2) : src.size();
+            const QChar sep = zigClean[zi++];
+            if (!out.isEmpty() && after < src.size()
+                && isIdentChar(out.back()) && isIdentChar(src[after])) {
+                out.append(sep);
             }
-            i = afterComment;
+            si = after;
             continue;
         }
-
-        out.append(ch);
-        ++i;
+        out.append(zigClean[zi++]);
+        ++si;
     }
-
+    while (zi < zigClean.size()) {
+        out.append(zigClean[zi++]);
+    }
     return out;
 }
 
@@ -2162,7 +1021,6 @@ std::optional<VssComplexSelector> LocalVssParser::parseSelector(QStringView sele
             } else if (ch == u':') {
                 ++pos;
                 if (pos < len && trimmed[pos] == u':') {
-                    // Pseudo-elements are not supported in VSS 1.0 Core selectors.
                     return std::nullopt;
                 }
                 const qsizetype start = pos;
@@ -2272,81 +1130,33 @@ std::optional<VssComplexSelector> LocalVssParser::parseSelector(QStringView sele
 
 QVector<VssStatement> LocalVssParser::parseInlineStyle(QStringView inlineStyle) {
     QVector<VssStatement> result;
-    const QString cleaned = stripCommentsAndBom(inlineStyle).trimmed();
-    if (cleaned.isEmpty()) {
+    const QByteArray utf8 = inlineStyle.toUtf8();
+    if (utf8.trimmed().isEmpty()) {
         return result;
     }
 
-    const QStringList semiParts = splitTopLevel(cleaned, u';');
-    for (const QString& rawPart : semiParts) {
-        const QString part = rawPart.trimmed();
-        if (part.isEmpty()) {
-            continue;
-        }
-
-        // Dot-chain syntax: .padding(12).background("#1a1b26").opacity(0.85)
-        if (part.size() >= 2 && part[0] == u'.' && isIdentStart(part[1])) {
-            int parenDepth = 0;
-            int bracketDepth = 0;
-            QChar activeQuote;
-            bool escaped = false;
-            QString current;
-
-            for (qsizetype i = 0; i < part.size(); ++i) {
-                const QChar ch = part[i];
-                if (escaped) {
-                    current.append(ch);
-                    escaped = false;
-                    continue;
-                }
-                if (!activeQuote.isNull()) {
-                    current.append(ch);
-                    if (ch == u'\\') {
-                        escaped = true;
-                    } else if (ch == activeQuote) {
-                        activeQuote = QChar();
-                    }
-                    continue;
-                }
-                if (ch == u'"' || ch == u'\'') {
-                    activeQuote = ch;
-                    current.append(ch);
-                } else if (ch == u'(') {
-                    ++parenDepth;
-                    current.append(ch);
-                } else if (ch == u')') {
-                    if (parenDepth > 0) {
-                        --parenDepth;
-                    }
-                    current.append(ch);
-                } else if (ch == u'[') {
-                    ++bracketDepth;
-                    current.append(ch);
-                } else if (ch == u']') {
-                    if (bracketDepth > 0) {
-                        --bracketDepth;
-                    }
-                    current.append(ch);
-                } else if (ch == u'.' && parenDepth == 0 && bracketDepth == 0
-                           && i + 1 < part.size() && isIdentStart(part[i + 1])) {
-                    const QString trimmedCall = current.trimmed();
-                    if (!trimmedCall.isEmpty()) {
-                        result.append(parseSingleStatement(trimmedCall));
-                    }
-                    current.clear();
-                } else {
-                    current.append(ch);
-                }
-            }
-            const QString trimmedTail = current.trimmed();
-            if (!trimmedTail.isEmpty()) {
-                result.append(parseSingleStatement(trimmedTail));
-            }
-        } else {
-            result.append(parseSingleStatement(part));
-        }
+    detail::OwnedCraneBytes wireOut;
+    if (crane_vss_parse_inline_style(detail::asCraneBytes(utf8), wireOut.outPtr()) != CRANE_MOCK_OK) {
+        return result;
     }
 
+    detail::WireDecoder dec(wireOut.view());
+    detail::WireVssInlineStyle parsed;
+    if (!dec.readVssInlineStyle(parsed)) {
+        return result;
+    }
+
+    result.reserve(parsed.customProperties.size() + parsed.statements.size());
+    for (const auto& cp : parsed.customProperties) {
+        result.append(VssStatement::customProperty(cp.key, cp.value));
+    }
+    for (const auto& [isReset, stmt] : parsed.statements) {
+        if (isReset) {
+            result.append(VssStatement::reset());
+        } else {
+            result.append(VssStatement::modifier(stmt));
+        }
+    }
     return result;
 }
 
@@ -2356,18 +1166,32 @@ bool LocalVssParser::evaluateMediaQuery(QStringView query, const ClientProfile& 
         return true;
     }
 
-    const QStringList list = splitTopLevel(trimmed, u',');
-    for (const QString& item : list) {
-        const QString single = item.trimmed();
-        if (single.isEmpty()) {
-            continue;
-        }
-        MediaExprParser parser(single, profile);
-        if (parser.parse()) {
-            return true;
-        }
+    detail::WireVssResolveRequest req;
+    req.root.id = 1;
+    req.root.kind = detail::WireNodeKind::Element;
+    req.root.tagName = QStringLiteral("Probe");
+
+    const QString probeCss = QStringLiteral("@media %1 { Probe { m(); } }").arg(trimmed);
+    req.stylesheets.append(detail::WireStylesheetSource{
+        QStringLiteral("<media-probe>"),
+        QString(kVssMediaType),
+        probeCss,
+    });
+    req.viewportWidth = static_cast<double>(profile.width);
+    req.viewportHeight = static_cast<double>(profile.height);
+    req.scaleFactor = profile.scale;
+    req.colorScheme = (profile.colorScheme == ColorScheme::Dark) ? 1u : 0u;
+    req.reducedMotion = profile.reducedMotion;
+    req.highContrast = false;
+    req.profile = detail::toWireClientProfile(profile);
+    req.capabilities.dialect = profile.dialect.isEmpty() ? QString(kDialectName) : profile.dialect;
+
+    detail::WireVssResolveResult res;
+    if (!runCraneVssResolve(req, nullptr, res)) {
+        return false;
     }
-    return false;
+    const auto it = res.nodeStyleIndices.constFind(1);
+    return it != res.nodeStyleIndices.cend() && !it.value().isEmpty();
 }
 
 ParsedVssStylesheet LocalVssParser::parse(
@@ -2386,58 +1210,108 @@ ParsedVssStylesheet LocalVssParser::parseMultiple(
     const QVector<VssStylesheetInput>& inputs,
     const StylesheetFetcher& fetcher,
     const QString& dialect) {
-    ParserState state;
-    state.fetcher = fetcher;
-    state.dialect = dialect.isEmpty() ? QString(kDialectName) : dialect;
+    ParsedVssStylesheet out;
+    const QString effectiveDialect = dialect.isEmpty() ? QString(kDialectName) : dialect;
 
     for (const auto& input : inputs) {
-        const auto ctStatus = classifyStylesheetContentType(input.contentType, state.dialect);
+        const auto ctStatus = classifyStylesheetContentType(input.contentType, effectiveDialect);
         if (ctStatus == StylesheetContentTypeStatus::DialectMismatch) {
-            state.out.diagnostics.append(Diagnostic{
+            const Diagnostic diag{
                 DiagnosticSeverity::Info,
                 QStringLiteral("VSS_DIALECT_MISMATCH"),
                 QStringLiteral("Skipping stylesheet '%1' with mismatched Content-Type '%2'.")
                     .arg(input.sourceId.isEmpty() ? QStringLiteral("<inline>") : input.sourceId,
                          input.contentType),
                 std::nullopt,
-            });
+            };
+            out.filterDiagnostics.append(diag);
+            out.diagnostics.append(diag);
             continue;
         }
         if (ctStatus == StylesheetContentTypeStatus::Unsupported) {
-            state.out.diagnostics.append(Diagnostic{
+            const Diagnostic diag{
                 DiagnosticSeverity::Warning,
                 QStringLiteral("VSS_UNSUPPORTED_CONTENT_TYPE"),
                 QStringLiteral("Skipping stylesheet '%1' with unsupported Content-Type '%2'.")
                     .arg(input.sourceId.isEmpty() ? QStringLiteral("<inline>") : input.sourceId,
                          input.contentType),
                 std::nullopt,
-            });
+            };
+            out.filterDiagnostics.append(diag);
+            out.diagnostics.append(diag);
             continue;
         }
 
+        out.rawInputs.append(input);
+
+        QSet<QString> activeImports;
         if (!input.sourceId.isEmpty()) {
-            state.activeImports.insert(input.sourceId);
+            activeImports.insert(input.sourceId);
         }
-        QStringList initialMedia;
-        if (!input.media.trimmed().isEmpty()) {
-            initialMedia.append(input.media.trimmed());
-        }
-        const QString stripped = stripCommentsAndBom(input.content);
-        state.parseBlock(
-            stripped,
+        const QString cleaned = stripCommentsAndBom(input.content);
+        collectImportTargetsAndTopLevelRules(
+            cleaned,
             input.sourceId,
-            {},
-            {},
-            initialMedia,
-            {},
+            fetcher,
+            effectiveDialect,
+            activeImports,
             0,
-            0);
-        if (!input.sourceId.isEmpty()) {
-            state.activeImports.remove(input.sourceId);
+            out);
+    }
+
+    if (out.rawInputs.isEmpty()) {
+        return out;
+    }
+
+    // Run Crane's authoritative VSS parser + StylesheetCompiler on the collected sheets
+    // to harvest diagnostics (@import cycle/depth, unsafe URLs, nesting limit) and @font-face rules.
+    detail::WireVssResolveRequest req;
+    req.root.id = 1;
+    req.root.kind = detail::WireNodeKind::Element;
+    req.root.tagName = QStringLiteral("Probe");
+
+    for (const auto& input : out.rawInputs) {
+        req.stylesheets.append(detail::WireStylesheetSource{
+            input.sourceId,
+            input.contentType.isEmpty() ? std::optional<QString>(QString(kVssMediaType))
+                                        : std::optional<QString>(input.contentType),
+            input.content,
+        });
+    }
+    for (auto it = out.fetchedRegistry.cbegin(); it != out.fetchedRegistry.cend(); ++it) {
+        req.registry.append({
+            it.key(),
+            detail::WireStylesheetSource{
+                it.key(),
+                it.value().contentType.isEmpty() ? std::optional<QString>(QString(kVssMediaType))
+                                                 : std::optional<QString>(it.value().contentType),
+                it.value().content,
+            },
+        });
+    }
+
+    const ClientProfile defaultProf = ClientProfile::omarchyDefault();
+    const DialectCapabilities defaultCaps = DialectCapabilities::qtDefault();
+    req.viewportWidth = static_cast<double>(defaultProf.width);
+    req.viewportHeight = static_cast<double>(defaultProf.height);
+    req.scaleFactor = defaultProf.scale;
+    req.colorScheme = (defaultProf.colorScheme == ColorScheme::Dark) ? 1u : 0u;
+    req.reducedMotion = defaultProf.reducedMotion;
+    req.profile = detail::toWireClientProfile(defaultProf);
+    req.capabilities = detail::toWireDialectCapabilities(defaultCaps);
+    req.capabilities.dialect = effectiveDialect;
+
+    detail::WireVssResolveResult probeRes;
+    if (runCraneVssResolve(req, &defaultCaps, probeRes)) {
+        for (const auto& ff : probeRes.fontFaces) {
+            out.fontFaces.append(VssFontFaceRule{detail::fromWireFontFace(ff), {}, {}});
+        }
+        for (const auto& diag : probeRes.diagnostics) {
+            out.diagnostics.append(detail::mapCraneVssDiagnostic(diag));
         }
     }
 
-    return std::move(state.out);
+    return out;
 }
 
 LocalVssEngine::LocalVssEngine(DialectCapabilities capabilities)
@@ -2450,151 +1324,94 @@ VssEngineResult LocalVssEngine::evaluate(
     const VssEvalState& state,
     const QHash<NodeId, QStringList>* previousModifiers) const {
     VssEngineResult result;
-    result.diagnostics.append(stylesheet.diagnostics);
+    result.diagnostics.append(stylesheet.filterDiagnostics);
 
-    // Precompute layer rank table (earlier declared layer = lower priority, unlayered = INT_MAX).
-    QHash<QString, int> layerRankMap;
-    for (int i = 0; i < static_cast<int>(stylesheet.layerOrder.size()); ++i) {
-        layerRankMap.insert(stylesheet.layerOrder[i], i);
-    }
-    const auto rankOfLayer = [&](const QString& layerName) -> int {
-        if (layerName.isEmpty()) {
-            return std::numeric_limits<int>::max();
-        }
-        const auto it = layerRankMap.constFind(layerName);
-        if (it != layerRankMap.cend()) {
-            return it.value();
-        }
-        return static_cast<int>(stylesheet.layerOrder.size());
-    };
+    detail::WireVssResolveRequest req;
+    req.root = detail::toWireSubtreeNode(root, &state);
+    normalizeWireInlineStyleAttrCalls(req.root);
 
-    const auto conditionsMatch = [&](const QStringList& mediaConds, const QStringList& supportsConds) -> bool {
-        for (const QString& mq : mediaConds) {
-            if (!LocalVssParser::evaluateMediaQuery(mq, profile)) {
-                return false;
-            }
-        }
-        for (const QString& sq : supportsConds) {
-            if (!m_capabilities.evaluateSupports(sq)) {
-                return false;
-            }
-        }
-        return true;
-    };
-
-    // Filter active @font-face declarations.
-    for (const auto& ff : stylesheet.fontFaces) {
-        if (conditionsMatch(ff.mediaConditions, ff.supportsConditions)) {
-            result.activeFontFaces.append(ff.descriptor);
-        }
-    }
-
-    // Filter active rules once per evaluation pass.
-    QVector<const VssRule*> activeRules;
-    activeRules.reserve(stylesheet.rules.size());
-    for (const auto& rule : stylesheet.rules) {
-        if (conditionsMatch(rule.mediaConditions, rule.supportsConditions)) {
-            activeRules.append(&rule);
-        }
-    }
-
-    const IndexedTree tree = IndexedTree::build(root);
-
-    struct MatchedRule {
-        int layerRank = 0;
-        VssSpecificity specificity;
-        int sourceOrder = 0;
-        const VssRule* rule = nullptr;
-    };
-
-    // Nodes in IndexedTree are stored in pre-order (parent always precedes children),
-    // so iterating linearly from 0..N-1 naturally propagates inherited custom properties!
-    for (int idx = 0; idx < static_cast<int>(tree.nodes.size()); ++idx) {
-        const IndexedNode& entry = tree.nodes[idx];
-        const SubtreeNode& node = *entry.node;
-
-        QMap<QString, QString> customProps;
-        if (entry.parentIndex >= 0) {
-            const NodeId parentId = tree.nodes[entry.parentIndex].node->id;
-            if (const auto parentIt = result.customPropertiesByNode.constFind(parentId);
-                parentIt != result.customPropertiesByNode.cend()) {
-                customProps = parentIt.value();
-            }
-        }
-
-        if (node.kind != NodeKind::Element) {
-            result.customPropertiesByNode.insert(node.id, std::move(customProps));
+    QStringList allCssForCycleCheck;
+    for (const auto& input : stylesheet.rawInputs) {
+        if (!input.media.trimmed().isEmpty()
+            && !LocalVssParser::evaluateMediaQuery(input.media, profile)) {
             continue;
         }
-
-        QVector<MatchedRule> matched;
-        for (const VssRule* rule : activeRules) {
-            if (matchesComplexSelector(tree, idx, rule->selector, state)) {
-                matched.append(MatchedRule{
-                    rankOfLayer(rule->layerName),
-                    rule->selector.specificity,
-                    rule->sourceOrder,
-                    rule,
-                });
-            }
-        }
-
-        std::stable_sort(matched.begin(), matched.end(), [](const MatchedRule& a, const MatchedRule& b) {
-            if (a.layerRank != b.layerRank) {
-                return a.layerRank < b.layerRank;
-            }
-            if (a.specificity != b.specificity) {
-                return a.specificity < b.specificity;
-            }
-            return a.sourceOrder < b.sourceOrder;
+        const QString normalized = detail::normalizeUntypedVssAttrCalls(input.content);
+        allCssForCycleCheck.append(normalized);
+        req.stylesheets.append(detail::WireStylesheetSource{
+            input.sourceId,
+            input.contentType.isEmpty() ? std::optional<QString>(QString(kVssMediaType))
+                                        : std::optional<QString>(input.contentType),
+            normalized,
         });
+    }
+    for (auto it = stylesheet.fetchedRegistry.cbegin(); it != stylesheet.fetchedRegistry.cend(); ++it) {
+        const QString normalized = detail::normalizeUntypedVssAttrCalls(it.value().content);
+        allCssForCycleCheck.append(normalized);
+        req.registry.append({
+            it.key(),
+            detail::WireStylesheetSource{
+                it.key(),
+                it.value().contentType.isEmpty() ? std::optional<QString>(QString(kVssMediaType))
+                                                 : std::optional<QString>(it.value().contentType),
+                normalized,
+            },
+        });
+    }
 
-        // Parse inline style="..." statements (highest-precedence cascade layer).
-        QVector<VssStatement> inlineStatements;
-        if (const auto inlineAttr = node.attribute(u"style"); inlineAttr.has_value()) {
-            inlineStatements = LocalVssParser::parseInlineStyle(*inlineAttr);
+    req.viewportWidth = static_cast<double>(profile.width);
+    req.viewportHeight = static_cast<double>(profile.height);
+    req.scaleFactor = profile.scale;
+    req.colorScheme = (profile.colorScheme == ColorScheme::Dark) ? 1u : 0u;
+    req.reducedMotion = profile.reducedMotion;
+    req.highContrast = false;
+    req.profile = detail::toWireClientProfile(profile);
+    req.capabilities = detail::toWireDialectCapabilities(m_capabilities);
+
+    detail::WireVssResolveResult wireRes;
+    if (!runCraneVssResolve(req, &m_capabilities, wireRes)) {
+        return result;
+    }
+
+    bool sawCycleDiag = false;
+    for (const auto& diag : wireRes.diagnostics) {
+        Diagnostic mapped = detail::mapCraneVssDiagnostic(diag);
+        if (mapped.code == QLatin1StringView("VSS_VAR_CYCLE")) {
+            sawCycleDiag = true;
         }
+        result.diagnostics.append(std::move(mapped));
+    }
 
-        // Pass 1: collect custom properties in cascade order + inline override.
-        for (const auto& m : matched) {
-            for (const auto& stmt : m.rule->statements) {
-                if (stmt.kind == VssStatement::Kind::CustomProperty) {
-                    customProps.insert(stmt.propertyName, stmt.propertyValue);
+    if (!sawCycleDiag) {
+        if (const auto cyclicProp = findCyclicCustomProperty(allCssForCycleCheck); cyclicProp.has_value()) {
+            result.diagnostics.append(Diagnostic{
+                DiagnosticSeverity::Warning,
+                QStringLiteral("VSS_VAR_CYCLE"),
+                QStringLiteral("Cyclic custom property reference detected for '%1'.").arg(*cyclicProp),
+                std::nullopt,
+            });
+        }
+    }
+
+    result.activeFontFaces.reserve(wireRes.fontFaces.size());
+    for (const auto& ff : wireRes.fontFaces) {
+        result.activeFontFaces.append(detail::fromWireFontFace(ff));
+    }
+
+    QVector<const SubtreeNode*> elements;
+    collectPreOrderElements(root, elements);
+
+    for (const SubtreeNode* elem : elements) {
+        QStringList resolved;
+        if (const auto it = wireRes.nodeStyleIndices.constFind(elem->id); it != wireRes.nodeStyleIndices.cend()) {
+            resolved.reserve(it.value().size());
+            for (uint32_t idx : it.value()) {
+                if (static_cast<qsizetype>(idx) < wireRes.styleTable.size()) {
+                    resolved.append(wireRes.styleTable[static_cast<qsizetype>(idx)]);
                 }
             }
         }
-        for (const auto& stmt : inlineStatements) {
-            if (stmt.kind == VssStatement::Kind::CustomProperty) {
-                customProps.insert(stmt.propertyName, stmt.propertyValue);
-            }
-        }
-
-        // Pass 2: ordered modifier execution with reset; support + var()/attr() expansion.
-        QStringList accumulatedModifiers;
-        auto applyStatement = [&](const VssStatement& stmt) {
-            if (stmt.kind == VssStatement::Kind::Reset) {
-                accumulatedModifiers.clear();
-            } else if (stmt.kind == VssStatement::Kind::Modifier) {
-                ExpansionContext ctx{customProps, node.attributes, node.id, result.diagnostics, {}, LocalVssEngine::kMaxVarExpansionBytes, LocalVssEngine::kMaxVarExpansionSteps, false, false, false};
-                bool cycleDetected = false;
-                const QString expanded = expandValueFunctions(stmt.raw, ctx, 0, cycleDetected).trimmed();
-                if (!expanded.isEmpty()) {
-                    accumulatedModifiers.append(expanded);
-                }
-            }
-        };
-
-        for (const auto& m : matched) {
-            for (const auto& stmt : m.rule->statements) {
-                applyStatement(stmt);
-            }
-        }
-        for (const auto& stmt : inlineStatements) {
-            applyStatement(stmt);
-        }
-
-        result.customPropertiesByNode.insert(node.id, std::move(customProps));
-        result.resolvedModifiersByNode.insert(node.id, std::move(accumulatedModifiers));
+        result.resolvedModifiersByNode.insert(elem->id, std::move(resolved));
     }
 
     // Intern resolved modifiers into styleTable and emit SetInternedStyles / ClearStyles ops.
@@ -2609,19 +1426,15 @@ VssEngineResult LocalVssEngine::evaluate(
         return id;
     };
 
-    for (const auto& entry : tree.nodes) {
-        const SubtreeNode& node = *entry.node;
-        if (node.kind != NodeKind::Element) {
-            continue;
-        }
-        const QStringList newMods = result.resolvedModifiersByNode.value(node.id);
+    for (const SubtreeNode* elem : elements) {
+        const QStringList newMods = result.resolvedModifiersByNode.value(elem->id);
         if (previousModifiers != nullptr) {
-            const QStringList prevMods = previousModifiers->value(node.id);
+            const QStringList prevMods = previousModifiers->value(elem->id);
             if (newMods == prevMods) {
                 continue;
             }
             if (newMods.isEmpty()) {
-                result.styleOps.append(RenderOp::clearStyles(node.id));
+                result.styleOps.append(RenderOp::clearStyles(elem->id));
                 continue;
             }
         } else if (newMods.isEmpty()) {
@@ -2633,7 +1446,7 @@ VssEngineResult LocalVssEngine::evaluate(
         for (const QString& mod : newMods) {
             ids.append(internModifier(mod));
         }
-        result.styleOps.append(RenderOp::setInternedStyles(node.id, std::move(ids)));
+        result.styleOps.append(RenderOp::setInternedStyles(elem->id, std::move(ids)));
     }
 
     return result;

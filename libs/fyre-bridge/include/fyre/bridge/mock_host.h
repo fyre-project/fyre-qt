@@ -15,6 +15,8 @@
 #include <functional>
 #include <optional>
 
+struct crane_mock_host;
+
 namespace fyre::bridge {
 
 struct MockRouteResponse {
@@ -47,6 +49,7 @@ public:
     explicit LocalVmlMockHost(
         ClientProfile initialProfile = ClientProfile::omarchyDefault(),
         QObject* parent = nullptr);
+    ~LocalVmlMockHost() override;
 
     // Route & stylesheet registration
     void registerRoute(const QString& path, RouteHandler handler);
@@ -162,11 +165,6 @@ private:
         QString body;
     };
 
-    struct RegisteredStylesheet {
-        QString contentType;
-        QString body;
-    };
-
     struct PendingDialog {
         DialogRequest request;
         DialogResponseHandler callback;
@@ -179,7 +177,6 @@ private:
         quint64 revision = 0;
         std::optional<SubtreeNode> root;
         QHash<NodeId, SubtreeNode> detachedNodes;
-        ParsedVssStylesheet parsedStylesheet;
         QVector<FontFaceDescriptor> headFontFaces;
         QString title;
         QMap<QString, QString> meta;
@@ -189,20 +186,33 @@ private:
         std::optional<LifecycleTemplate> lastLifecycleTemplate;
     };
 
-    bool loadPathIntoTab(TabId tabId, const QString& path);
+    struct CapturedEvents;
+    class CaptureGuard;
+
+    bool loadPathIntoTab(TabId tabId, const QString& path, uint8_t presentationHint = 0);
     bool renderDocumentIntoTab(
         TabState& tab,
         const QString& vmlBody,
         const QString& path,
         int statusCode,
-        bool fromCache);
+        bool fromCache,
+        uint8_t presentationHint = 0);
     void renderLifecycleFallbackIntoTab(
         TabState& tab,
         LifecycleTemplateKind kind,
         const QString& path,
         int statusCode,
         const QString& errorMessage);
-    std::optional<RenderCommit> restyleTab(TabState& tab, bool forceEmit = false);
+    std::optional<RenderCommit> commitCapturedStyleDiff(
+        TabState& tab,
+        const CapturedEvents& captured,
+        bool forceEmit = false);
+
+    void pushProfileToCraneLocked(const ClientProfile& profile, bool includeViewports);
+    void pushCapabilitiesToCraneLocked();
+    void onCraneEvent(uint32_t kind, TabId tabId, const uint8_t* ptr, size_t len);
+
+    friend struct CraneEventTrampoline;
 
     void setConnectionStateLocked(ConnectionState nextState);
     void notifyCommit(const RenderCommit& commit);
@@ -212,18 +222,17 @@ private:
     void notifyConnectionState(ConnectionState state);
 
     mutable QRecursiveMutex m_mutex;
+    crane_mock_host* m_craneHost = nullptr;
+    CapturedEvents* m_capture = nullptr;
     ClientProfile m_profile;
     DialectCapabilities m_capabilities;
     LifecycleTemplateStore m_lifecycleTemplates;
     ConnectionState m_connectionState = ConnectionState::Connected;
-    bool m_simulatedOffline = false;
 
     QHash<QString, RouteHandler> m_routes;
     QHash<QString, int> m_statusOverrides;
     QHash<QString, CachedEntry> m_cache;
-    QHash<QString, RegisteredStylesheet> m_stylesheets;
 
-    TabId m_nextTabId = 1;
     QHash<TabId, TabState> m_tabs;
 
     quint64 m_nextDialogId = 1;

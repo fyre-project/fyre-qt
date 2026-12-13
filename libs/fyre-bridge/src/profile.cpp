@@ -1,9 +1,9 @@
 #include "fyre/bridge/profile.h"
 
+#include "crane_wire_codec.h"
 #include "fyre/bridge/types.h"
 
 #include <QLocale>
-#include <QStringList>
 #include <QSysInfo>
 
 #include <cmath>
@@ -11,149 +11,6 @@
 namespace fyre::bridge {
 
 namespace {
-
-bool isRfc9110Tchar(QChar ch) {
-    const ushort u = ch.unicode();
-    if ((u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9')) {
-        return true;
-    }
-    switch (u) {
-    case '!':
-    case '#':
-    case '$':
-    case '%':
-    case '&':
-    case '\'':
-    case '*':
-    case '+':
-    case '-':
-    case '.':
-    case '^':
-    case '_':
-    case '`':
-    case '|':
-    case '~':
-        return true;
-    default:
-        return false;
-    }
-}
-
-bool isRfc9110Token(QStringView value) {
-    if (value.isEmpty()) {
-        return false;
-    }
-    for (QChar ch : value) {
-        if (!isRfc9110Tchar(ch)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-QString formatParamValue(const QString& value) {
-    if (isRfc9110Token(value)) {
-        return value;
-    }
-    QString out;
-    out.reserve(value.size() + 2);
-    out.append(u'"');
-    for (QChar ch : value) {
-        if (ch == u'"' || ch == u'\\') {
-            out.append(u'\\');
-        }
-        out.append(ch);
-    }
-    out.append(u'"');
-    return out;
-}
-
-QString formatScale(double scale) {
-    if (!std::isfinite(scale) || scale <= 0.0) {
-        return QStringLiteral("1");
-    }
-    QString formatted = QString::number(scale, 'f', 4);
-    while (formatted.contains(u'.') && formatted.endsWith(u'0')) {
-        formatted.chop(1);
-    }
-    if (formatted.endsWith(u'.')) {
-        formatted.chop(1);
-    }
-    return formatted;
-}
-
-QStringList splitRespectingQuotes(QStringView input, QChar separator) {
-    QStringList parts;
-    QString current;
-    bool inQuotes = false;
-    bool escaped = false;
-
-    for (QChar ch : input) {
-        if (escaped) {
-            current.append(ch);
-            escaped = false;
-            continue;
-        }
-        if (inQuotes) {
-            if (ch == u'\\') {
-                current.append(ch);
-                escaped = true;
-            } else if (ch == u'"') {
-                current.append(ch);
-                inQuotes = false;
-            } else {
-                current.append(ch);
-            }
-        } else {
-            if (ch == u'"') {
-                current.append(ch);
-                inQuotes = true;
-            } else if (ch == separator) {
-                parts.append(current);
-                current.clear();
-            } else {
-                current.append(ch);
-            }
-        }
-    }
-    if (!current.isEmpty() || !parts.isEmpty()) {
-        parts.append(current);
-    }
-    return parts;
-}
-
-std::optional<QString> parseParamValue(QStringView raw) {
-    const QStringView trimmed = raw.trimmed();
-    if (trimmed.isEmpty()) {
-        return QString{};
-    }
-    if (trimmed.front() == u'"') {
-        if (trimmed.size() < 2 || trimmed.back() != u'"') {
-            return std::nullopt;
-        }
-        QString out;
-        out.reserve(trimmed.size() - 2);
-        bool escaped = false;
-        for (qsizetype i = 1; i < trimmed.size() - 1; ++i) {
-            const QChar ch = trimmed[i];
-            if (escaped) {
-                out.append(ch);
-                escaped = false;
-            } else if (ch == u'\\') {
-                escaped = true;
-            } else if (ch == u'"') {
-                return std::nullopt;
-            } else {
-                out.append(ch);
-            }
-        }
-        if (escaped) {
-            return std::nullopt;
-        }
-        return out;
-    }
-    return trimmed.toString();
-}
 
 std::optional<bool> parseBool(QStringView value) {
     const QString lowered = value.trimmed().toString().toLower();
@@ -277,169 +134,110 @@ std::optional<OmarchyTheme> omarchyThemeFromString(QStringView value) {
 }
 
 QString ClientProfile::acceptHeader() const {
-    const QString activeDialect = dialect.isEmpty() ? QString(kDialectName) : dialect;
-    QStringList parts;
-    parts.reserve(12);
-    parts.append(QStringLiteral("text/%1+vml").arg(activeDialect));
-    parts.append(QStringLiteral("target=%1").arg(formatParamValue(toWireString(target))));
-    parts.append(QStringLiteral("compositor=%1").arg(formatParamValue(compositor)));
-    parts.append(QStringLiteral("color-scheme=%1").arg(formatParamValue(toWireString(colorScheme))));
-    parts.append(QStringLiteral("theme=%1").arg(formatParamValue(toWireString(theme))));
-    parts.append(QStringLiteral("tiling=%1").arg(tiling ? QStringLiteral("true") : QStringLiteral("false")));
-    parts.append(QStringLiteral("scale=%1").arg(formatScale(scale)));
-    parts.append(QStringLiteral("width=%1").arg(width));
-    parts.append(QStringLiteral("height=%1").arg(height));
-    parts.append(QStringLiteral("reduced-motion=%1").arg(reducedMotion ? QStringLiteral("true") : QStringLiteral("false")));
-    parts.append(QStringLiteral("locale=%1").arg(formatParamValue(locale)));
-    parts.append(QStringLiteral("os=%1").arg(formatParamValue(osVersion)));
-    return parts.join(QStringLiteral("; "));
+    detail::WireEncoder enc;
+    enc.writeClientProfile(detail::toWireClientProfile(*this));
+
+    detail::OwnedCraneBytes formatted;
+    const crane_mock_status status = crane_accept_format(enc.view(), formatted.outPtr());
+    if (status != CRANE_MOCK_OK) {
+        return {};
+    }
+    return formatted.toQString();
 }
 
 std::optional<ClientProfile> ClientProfile::parseAcceptHeader(QStringView header) {
-    const QStringView trimmedHeader = header.trimmed();
-    if (trimmedHeader.isEmpty()) {
+    const QByteArray headerUtf8 = header.trimmed().toUtf8();
+    if (headerUtf8.isEmpty()) {
         return std::nullopt;
     }
 
-    struct Candidate {
-        ClientProfile profile;
-        double quality = 1.0;
-        bool isPrimaryMediaType = false;
-    };
+    const QByteArray dialectUtf8 = QString(kDialectName).toUtf8();
+    detail::OwnedCraneBytes profileWire;
+    double quality = 0.0;
 
-    std::optional<Candidate> best;
-    const QStringList ranges = splitRespectingQuotes(trimmedHeader, u',');
-
-    for (const QString& range : ranges) {
-        const QString trimmedRange = range.trimmed();
-        if (trimmedRange.isEmpty()) {
-            continue;
-        }
-        const QStringList segments = splitRespectingQuotes(trimmedRange, u';');
-        if (segments.isEmpty()) {
-            continue;
-        }
-        const QString mediaType = segments.first().trimmed().toLower();
-        const bool isPrimary = (mediaType == kVmlMediaType);
-        const bool isLegacy = (mediaType == kLegacyVmlMediaType);
-        if (!isPrimary && !isLegacy) {
-            continue;
-        }
-
-        ClientProfile profile;
-        profile.dialect = QString(kDialectName);
-        double quality = 1.0;
-        bool valid = true;
-
-        for (qsizetype i = 1; i < segments.size(); ++i) {
-            const QString seg = segments[i].trimmed();
-            if (seg.isEmpty()) {
-                continue;
-            }
-            const qsizetype eqPos = seg.indexOf(u'=');
-            if (eqPos <= 0) {
-                valid = false;
-                break;
-            }
-            const QString key = seg.left(eqPos).trimmed().toLower();
-            const auto parsedVal = parseParamValue(QStringView(seg).mid(eqPos + 1));
-            if (!parsedVal.has_value()) {
-                valid = false;
-                break;
-            }
-            const QString& val = *parsedVal;
-
-            if (key == QLatin1StringView("q")) {
-                bool ok = false;
-                const double q = val.toDouble(&ok);
-                if (!ok || !std::isfinite(q) || q < 0.0 || q > 1.0) {
-                    valid = false;
-                    break;
-                }
-                quality = q;
-            } else if (key == QLatin1StringView("target")) {
-                const auto parsedTarget = targetPlatformFromString(val);
-                if (!parsedTarget.has_value()) {
-                    valid = false;
-                    break;
-                }
-                profile.target = *parsedTarget;
-            } else if (key == QLatin1StringView("compositor")) {
-                profile.compositor = val;
-            } else if (key == QLatin1StringView("color-scheme")) {
-                const auto parsedScheme = colorSchemeFromString(val);
-                if (!parsedScheme.has_value()) {
-                    valid = false;
-                    break;
-                }
-                profile.colorScheme = *parsedScheme;
-            } else if (key == QLatin1StringView("theme")) {
-                const auto parsedTheme = omarchyThemeFromString(val);
-                if (!parsedTheme.has_value()) {
-                    valid = false;
-                    break;
-                }
-                profile.theme = *parsedTheme;
-            } else if (key == QLatin1StringView("tiling")) {
-                const auto parsedBool = parseBool(val);
-                if (!parsedBool.has_value()) {
-                    valid = false;
-                    break;
-                }
-                profile.tiling = *parsedBool;
-            } else if (key == QLatin1StringView("scale")) {
-                bool ok = false;
-                const double s = val.toDouble(&ok);
-                if (!ok || !std::isfinite(s) || s <= 0.0) {
-                    valid = false;
-                    break;
-                }
-                profile.scale = s;
-            } else if (key == QLatin1StringView("width")) {
-                bool ok = false;
-                const int w = val.toInt(&ok);
-                if (!ok || w <= 0) {
-                    valid = false;
-                    break;
-                }
-                profile.width = w;
-            } else if (key == QLatin1StringView("height")) {
-                bool ok = false;
-                const int h = val.toInt(&ok);
-                if (!ok || h <= 0) {
-                    valid = false;
-                    break;
-                }
-                profile.height = h;
-            } else if (key == QLatin1StringView("reduced-motion")) {
-                const auto parsedBool = parseBool(val);
-                if (!parsedBool.has_value()) {
-                    valid = false;
-                    break;
-                }
-                profile.reducedMotion = *parsedBool;
-            } else if (key == QLatin1StringView("locale")) {
-                profile.locale = val;
-            } else if (key == QLatin1StringView("os")) {
-                profile.osVersion = val;
-            }
-        }
-
-        if (!valid || quality <= 0.0) {
-            continue;
-        }
-
-        if (!best.has_value()
-            || quality > best->quality
-            || (quality == best->quality && isPrimary && !best->isPrimaryMediaType)) {
-            best = Candidate{std::move(profile), quality, isPrimary};
-        }
-    }
-
-    if (!best.has_value()) {
+    const crane_mock_status status = crane_accept_parse_detailed(
+        detail::asCraneBytes(headerUtf8),
+        detail::asCraneBytes(dialectUtf8),
+        profileWire.outPtr(),
+        &quality);
+    if (status != CRANE_MOCK_OK || !std::isfinite(quality) || quality <= 0.0) {
         return std::nullopt;
     }
-    return best->profile;
+
+    detail::WireDecoder dec(profileWire.view());
+    detail::WireClientProfile wireProfile;
+    if (!dec.readClientProfile(wireProfile)) {
+        return std::nullopt;
+    }
+
+    ClientProfile profile;
+    profile.dialect = QString(kDialectName);
+
+    for (const auto& kv : wireProfile.params) {
+        const QString key = kv.key.trimmed().toLower();
+        const QString& val = kv.value;
+
+        if (key == QLatin1StringView("target")) {
+            const auto parsedTarget = targetPlatformFromString(val);
+            if (!parsedTarget.has_value()) {
+                return std::nullopt;
+            }
+            profile.target = *parsedTarget;
+        } else if (key == QLatin1StringView("compositor")) {
+            profile.compositor = val;
+        } else if (key == QLatin1StringView("color-scheme")) {
+            const auto parsedScheme = colorSchemeFromString(val);
+            if (!parsedScheme.has_value()) {
+                return std::nullopt;
+            }
+            profile.colorScheme = *parsedScheme;
+        } else if (key == QLatin1StringView("theme")) {
+            const auto parsedTheme = omarchyThemeFromString(val);
+            if (!parsedTheme.has_value()) {
+                return std::nullopt;
+            }
+            profile.theme = *parsedTheme;
+        } else if (key == QLatin1StringView("tiling")) {
+            const auto parsedBool = parseBool(val);
+            if (!parsedBool.has_value()) {
+                return std::nullopt;
+            }
+            profile.tiling = *parsedBool;
+        } else if (key == QLatin1StringView("scale")) {
+            bool ok = false;
+            const double s = val.toDouble(&ok);
+            if (!ok || !std::isfinite(s) || s <= 0.0) {
+                return std::nullopt;
+            }
+            profile.scale = s;
+        } else if (key == QLatin1StringView("width")) {
+            bool ok = false;
+            const int w = val.toInt(&ok);
+            if (!ok || w <= 0) {
+                return std::nullopt;
+            }
+            profile.width = w;
+        } else if (key == QLatin1StringView("height")) {
+            bool ok = false;
+            const int h = val.toInt(&ok);
+            if (!ok || h <= 0) {
+                return std::nullopt;
+            }
+            profile.height = h;
+        } else if (key == QLatin1StringView("reduced-motion")) {
+            const auto parsedBool = parseBool(val);
+            if (!parsedBool.has_value()) {
+                return std::nullopt;
+            }
+            profile.reducedMotion = *parsedBool;
+        } else if (key == QLatin1StringView("locale")) {
+            profile.locale = val;
+        } else if (key == QLatin1StringView("os")) {
+            profile.osVersion = val;
+        }
+    }
+
+    return profile;
 }
 
 ClientProfile ClientProfile::omarchyDefault() {

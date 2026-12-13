@@ -121,3 +121,14 @@ cmake -B build -G Ninja -DCMAKE_PREFIX_PATH=/opt/homebrew
 cmake --build build
 ctest --test-dir build --output-on-failure
 ```
+
+---
+
+## Specifications & Shared Engine
+
+`libs/fyre-bridge` delegates VML 2.0 parsing/serialization, VSS 1.0 Core parsing/cascade resolution, RFC 9110 `Accept` content negotiation, and the stateful local mock host to the shared Zig **`crane-mock`** engine (`third_party/crane-mock/`, refreshable via `./scripts/sync-crane-mock.sh`).
+
+- **VML 2.0 Specification** (`text/qt+vml`): [fyre-project/vml-spec](https://github.com/fyre-project/vml-spec)
+- **VSS 1.0 Specification** (`text/qt+vss` & `text/vss`): [fyre-project/vss-spec](https://github.com/fyre-project/vss-spec)
+- **Shared Zig Mock Crane Engine**: [fyre-project/crane-mock](https://github.com/fyre-project/crane-mock)
+- **Fyre Client Specification & Skill**: [fyre-project/client-spec](https://github.com/fyre-project/client-spec)

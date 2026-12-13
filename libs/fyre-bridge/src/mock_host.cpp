@@ -1,10 +1,55 @@
 #include "fyre/bridge/mock_host.h"
 
+#include "crane_wire_codec.h"
+
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QMutexLocker>
 
 #include <algorithm>
 
 namespace fyre::bridge {
+
+struct CraneEventTrampoline {
+    static void onEvent(
+        void* ctx,
+        uint32_t kind,
+        crane_tab_id tabId,
+        crane_bytes_t payload) {
+        if (ctx == nullptr) {
+            return;
+        }
+        static_cast<LocalVmlMockHost*>(ctx)->onCraneEvent(
+            kind,
+            static_cast<TabId>(tabId),
+            payload.ptr,
+            payload.len);
+    }
+};
+
+struct LocalVmlMockHost::CapturedEvents {
+    QVector<detail::WireRenderCommit> commits;
+    QVector<FontFaceDescriptor> fontFaces;
+    QVector<Diagnostic> diagnostics;
+};
+
+class LocalVmlMockHost::CaptureGuard {
+public:
+    CaptureGuard(CapturedEvents*& slot, CapturedEvents& target)
+        : m_slot(slot)
+        , m_prev(slot) {
+        m_slot = &target;
+    }
+
+    ~CaptureGuard() { m_slot = m_prev; }
+
+    CaptureGuard(const CaptureGuard&) = delete;
+    CaptureGuard& operator=(const CaptureGuard&) = delete;
+
+private:
+    CapturedEvents*& m_slot;
+    CapturedEvents* m_prev = nullptr;
+};
 
 namespace {
 
@@ -60,6 +105,15 @@ bool existsAnywhere(
     return false;
 }
 
+void collectPreOrderElements(const SubtreeNode& node, QVector<const SubtreeNode*>& out) {
+    if (node.kind == NodeKind::Element) {
+        out.append(&node);
+    }
+    for (const auto& child : node.children) {
+        collectPreOrderElements(child, out);
+    }
+}
+
 QVector<FontFaceDescriptor> mergeFontFaces(
     const QVector<FontFaceDescriptor>& headFaces,
     const QVector<FontFaceDescriptor>& vssFaces) {
@@ -70,6 +124,143 @@ QVector<FontFaceDescriptor> mergeFontFaces(
         }
     }
     return merged;
+}
+
+void internStyleOpsFromMap(
+    const SubtreeNode& root,
+    const QHash<NodeId, QStringList>& nextStyles,
+    const QHash<NodeId, QStringList>* prevStyles,
+    QStringList& outStyleTable,
+    QVector<RenderOp>& outStyleOps) {
+    QVector<const SubtreeNode*> elements;
+    collectPreOrderElements(root, elements);
+
+    QHash<QString, quint32> internTable;
+    for (qsizetype i = 0; i < outStyleTable.size(); ++i) {
+        internTable.insert(outStyleTable[i], static_cast<quint32>(i));
+    }
+    auto internMod = [&](const QString& mod) -> quint32 {
+        if (const auto it = internTable.constFind(mod); it != internTable.cend()) {
+            return it.value();
+        }
+        const auto id = static_cast<quint32>(outStyleTable.size());
+        outStyleTable.append(mod);
+        internTable.insert(mod, id);
+        return id;
+    };
+
+    for (const SubtreeNode* elem : elements) {
+        const QStringList newMods = nextStyles.value(elem->id);
+        if (prevStyles != nullptr) {
+            const QStringList oldMods = prevStyles->value(elem->id);
+            if (newMods == oldMods) {
+                continue;
+            }
+            if (newMods.isEmpty()) {
+                outStyleOps.append(RenderOp::clearStyles(elem->id));
+                continue;
+            }
+        } else if (newMods.isEmpty()) {
+            continue;
+        }
+
+        QVector<quint32> ids;
+        ids.reserve(newMods.size());
+        for (const QString& mod : newMods) {
+            ids.append(internMod(mod));
+        }
+        outStyleOps.append(RenderOp::setInternedStyles(elem->id, std::move(ids)));
+    }
+}
+
+void applyCapturedStyleCommits(
+    TabId tabId,
+    const QVector<detail::WireRenderCommit>& commits,
+    QHash<NodeId, QStringList>& inOutStyles) {
+    for (const auto& wireCommit : commits) {
+        if (static_cast<TabId>(wireCommit.tabId) != tabId) {
+            continue;
+        }
+        for (const auto& op : wireCommit.ops) {
+            if (op.tag == detail::WireRenderOp::Tag::SetInternedStyles) {
+                QStringList resolved;
+                resolved.reserve(op.styleIndices.size());
+                for (uint32_t idx : op.styleIndices) {
+                    if (static_cast<qsizetype>(idx) < wireCommit.styleTable.size()) {
+                        resolved.append(wireCommit.styleTable[static_cast<qsizetype>(idx)]);
+                    }
+                }
+                inOutStyles.insert(static_cast<NodeId>(op.nodeId), std::move(resolved));
+            } else if (op.tag == detail::WireRenderOp::Tag::SetResolvedStyles) {
+                if (op.styleStatements.has_value()) {
+                    inOutStyles.insert(static_cast<NodeId>(op.nodeId), *op.styleStatements);
+                } else {
+                    inOutStyles.insert(static_cast<NodeId>(op.nodeId), {});
+                }
+            }
+        }
+    }
+}
+
+detail::WireControlState toWireControlState(const std::optional<ControlState>& state) {
+    detail::WireControlState out;
+    if (!state.has_value()) {
+        return out;
+    }
+    if (const auto txt = state->textValue(); txt.has_value()) {
+        out.tag = detail::WireControlState::Tag::Text;
+        out.textValue = *txt;
+    } else if (const auto b = state->boolValue(); b.has_value()) {
+        out.tag = detail::WireControlState::Tag::Checked;
+        out.checkedValue = *b;
+    } else if (const auto num = state->numberValue(); num.has_value()) {
+        out.tag = detail::WireControlState::Tag::Numeric;
+        out.numericValue = *num;
+    } else if (const auto sel = state->selectionValue(); sel.has_value()) {
+        out.tag = detail::WireControlState::Tag::Selection;
+        out.listValues = sel->selectedValues;
+    }
+    return out;
+}
+
+detail::WireInputEvent toWireInputEvent(const InputEvent& event) {
+    detail::WireInputEvent out;
+    out.nodeId = event.nodeId;
+    switch (event.kind) {
+    case InputEvent::Kind::Activate:
+        out.tag = detail::WireInputEvent::Tag::Activate;
+        break;
+    case InputEvent::Kind::EditControl:
+        out.tag = detail::WireInputEvent::Tag::EditControl;
+        out.controlState = toWireControlState(event.controlState);
+        break;
+    case InputEvent::Kind::FocusChanged:
+        out.tag = detail::WireInputEvent::Tag::Focus;
+        out.optionalNodeId = event.focused ? std::optional<uint64_t>(event.nodeId) : std::nullopt;
+        break;
+    case InputEvent::Kind::CustomEvent: {
+        out.tag = detail::WireInputEvent::Tag::CustomEvent;
+        out.eventName = event.eventName;
+        if (!event.payload.isEmpty()) {
+            const QJsonObject obj = QJsonObject::fromVariantMap(event.payload);
+            out.detailJson = QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+        }
+        break;
+    }
+    }
+    return out;
+}
+
+void normalizeWireInlineStyles(detail::WireSubtreeNode& node) {
+    for (auto& kv : node.attributes) {
+        if (kv.key == QLatin1StringView("style")
+            && kv.value.contains(QLatin1StringView("attr("), Qt::CaseInsensitive)) {
+            kv.value = detail::normalizeUntypedVssAttrCalls(kv.value);
+        }
+    }
+    for (auto& child : node.children) {
+        normalizeWireInlineStyles(child);
+    }
 }
 
 } // namespace
@@ -113,7 +304,106 @@ MockRouteResponse MockRouteResponse::error(int statusCode, QString body) {
 LocalVmlMockHost::LocalVmlMockHost(ClientProfile initialProfile, QObject* parent)
     : QObject(parent)
     , m_profile(std::move(initialProfile))
-    , m_capabilities(DialectCapabilities::qtDefault()) {}
+    , m_capabilities(DialectCapabilities::qtDefault()) {
+    const QByteArray dialectUtf8 = QString(kDialectName).toUtf8();
+    crane_mock_host_options_t opts{};
+    opts.struct_size = sizeof(crane_mock_host_options_t);
+    opts.mode = CRANE_HOST_MODE_LOCAL_VML;
+    opts.dialect = detail::asCraneBytes(dialectUtf8);
+    opts.on_event = &CraneEventTrampoline::onEvent;
+    opts.event_ctx = this;
+
+    m_craneHost = crane_mock_host_create(&opts);
+    if (m_craneHost != nullptr) {
+        (void)crane_mock_host_start(m_craneHost);
+        pushCapabilitiesToCraneLocked();
+        pushProfileToCraneLocked(m_profile, false);
+    }
+}
+
+LocalVmlMockHost::~LocalVmlMockHost() {
+    if (m_craneHost != nullptr) {
+        crane_mock_host_set_delegate(m_craneHost, nullptr, nullptr);
+        crane_mock_host_shutdown(m_craneHost);
+        crane_mock_host_destroy(m_craneHost);
+        m_craneHost = nullptr;
+    }
+}
+
+void LocalVmlMockHost::onCraneEvent(
+    uint32_t kind,
+    TabId /*tabId*/,
+    const uint8_t* ptr,
+    size_t len) {
+    if (m_capture == nullptr || ptr == nullptr || len == 0) {
+        return;
+    }
+    const crane_bytes_t slice{ptr, len};
+    detail::WireDecoder dec(slice);
+
+    if (kind == CRANE_EVENT_RENDER_COMMIT) {
+        detail::WireRenderCommit commit;
+        if (dec.readRenderCommit(commit)) {
+            m_capture->commits.append(std::move(commit));
+        }
+    } else if (kind == CRANE_EVENT_FONT_FACE) {
+        detail::WireFontFacePayload ff;
+        if (dec.readFontFacePayload(ff)) {
+            m_capture->fontFaces.append(detail::fromWireFontFace(ff));
+        }
+    } else if (kind == CRANE_EVENT_CONSOLE) {
+        detail::WireConsoleMessage msg;
+        if (dec.readConsoleMessage(msg)) {
+            detail::WireDiagnostic wd;
+            wd.severity = (msg.level >= 3u) ? 1u : 0u;
+            wd.message = msg.message;
+            m_capture->diagnostics.append(detail::mapCraneVssDiagnostic(wd));
+        }
+    }
+}
+
+void LocalVmlMockHost::pushCapabilitiesToCraneLocked() {
+    if (m_craneHost == nullptr) {
+        return;
+    }
+    detail::WireEncoder enc;
+    enc.writeDialectCapabilities(detail::toWireDialectCapabilities(m_capabilities));
+    crane_mock_host_set_dialect_capabilities(
+        m_craneHost,
+        enc.view(),
+        &detail::craneSupportsProbeTrampoline,
+        &m_capabilities,
+        nullptr);
+}
+
+void LocalVmlMockHost::pushProfileToCraneLocked(const ClientProfile& profile, bool includeViewports) {
+    if (m_craneHost == nullptr) {
+        return;
+    }
+    {
+        detail::WireEncoder prefsEnc;
+        prefsEnc.writeUserPreferences(detail::toWireUserPreferences(profile));
+        crane_mock_host_set_preferences(m_craneHost, prefsEnc.view());
+    }
+    if (includeViewports) {
+        QVector<TabId> tabIds = m_tabs.keys().toVector();
+        std::sort(tabIds.begin(), tabIds.end());
+        const crane_viewport_metrics_t metrics{
+            static_cast<double>(profile.width),
+            static_cast<double>(profile.height),
+            profile.scale,
+            60.0,
+        };
+        for (TabId tabId : tabIds) {
+            crane_mock_host_set_viewport(m_craneHost, tabId, metrics);
+        }
+    }
+    {
+        detail::WireEncoder profEnc;
+        profEnc.writeClientProfile(detail::toWireClientProfile(profile));
+        crane_mock_host_set_client_profile(m_craneHost, profEnc.view());
+    }
+}
 
 void LocalVmlMockHost::registerRoute(const QString& path, RouteHandler handler) {
     QMutexLocker locker(&m_mutex);
@@ -133,6 +423,15 @@ void LocalVmlMockHost::registerStaticRoute(
         r.cacheable = cacheable;
         return r;
     });
+    if (statusCode == 200 && m_craneHost != nullptr) {
+        const QByteArray pathUtf8 = path.toUtf8();
+        const QByteArray vmlUtf8 = detail::normalizeVmlInlineStyleAttrCalls(vmlBody).toUtf8();
+        (void)crane_mock_host_register_route(
+            m_craneHost,
+            detail::asCraneBytes(pathUtf8),
+            detail::asCraneBytes(vmlUtf8),
+            false);
+    }
 }
 
 void LocalVmlMockHost::unregisterRoute(const QString& path) {
@@ -145,23 +444,46 @@ void LocalVmlMockHost::registerStylesheet(
     const QString& contentType,
     const QString& body) {
     QMutexLocker locker(&m_mutex);
-    m_stylesheets.insert(path, RegisteredStylesheet{contentType, body});
+    if (m_craneHost == nullptr) {
+        return;
+    }
+    const QByteArray pathUtf8 = path.toUtf8();
+    const QByteArray ctUtf8 = contentType.toUtf8();
+    const QByteArray bodyUtf8 = detail::normalizeUntypedVssAttrCalls(body).toUtf8();
+    (void)crane_mock_host_register_stylesheet(
+        m_craneHost,
+        detail::asCraneBytes(pathUtf8),
+        detail::asCraneBytes(ctUtf8),
+        detail::asCraneBytes(bodyUtf8),
+        false);
+    (void)crane_mock_host_register_stylesheet(
+        m_craneHost,
+        detail::asCraneBytes(pathUtf8),
+        detail::asCraneBytes(ctUtf8),
+        detail::asCraneBytes(bodyUtf8),
+        true);
 }
 
 void LocalVmlMockHost::unregisterStylesheet(const QString& path) {
     QMutexLocker locker(&m_mutex);
-    m_stylesheets.remove(path);
+    if (m_craneHost == nullptr) {
+        return;
+    }
+    const QByteArray pathUtf8 = path.toUtf8();
+    crane_mock_host_unregister_stylesheet(m_craneHost, detail::asCraneBytes(pathUtf8));
 }
 
 void LocalVmlMockHost::setSimulatedOffline(bool offline) {
     QMutexLocker locker(&m_mutex);
-    m_simulatedOffline = offline;
+    if (m_craneHost != nullptr) {
+        crane_mock_host_set_simulated_offline(m_craneHost, offline);
+    }
     setConnectionStateLocked(offline ? ConnectionState::Disconnected : ConnectionState::Connected);
 }
 
 bool LocalVmlMockHost::isSimulatedOffline() const {
     QMutexLocker locker(&m_mutex);
-    return m_simulatedOffline;
+    return m_craneHost != nullptr && crane_mock_host_is_simulated_offline(m_craneHost);
 }
 
 void LocalVmlMockHost::setSimulatedStatusOverride(const QString& path, int statusCode) {
@@ -185,6 +507,15 @@ void LocalVmlMockHost::markCachedRoute(
     const QString& contentType) {
     QMutexLocker locker(&m_mutex);
     m_cache.insert(path, CachedEntry{contentType, vmlBody});
+    if (m_craneHost != nullptr) {
+        const QByteArray pathUtf8 = path.toUtf8();
+        const QByteArray vmlUtf8 = detail::normalizeVmlInlineStyleAttrCalls(vmlBody).toUtf8();
+        (void)crane_mock_host_register_route(
+            m_craneHost,
+            detail::asCraneBytes(pathUtf8),
+            detail::asCraneBytes(vmlUtf8),
+            true);
+    }
 }
 
 bool LocalVmlMockHost::isRouteCached(const QString& path) const {
@@ -221,6 +552,9 @@ ClientProfile LocalVmlMockHost::clientProfile() const {
 void LocalVmlMockHost::setClientProfile(const ClientProfile& profile) {
     QMutexLocker locker(&m_mutex);
     m_profile = profile;
+    CapturedEvents discarded;
+    CaptureGuard guard(m_capture, discarded);
+    pushProfileToCraneLocked(profile, true);
 }
 
 QVector<RenderCommit> LocalVmlMockHost::syncClientProfile(const ClientProfile& newProfile) {
@@ -228,6 +562,12 @@ QVector<RenderCommit> LocalVmlMockHost::syncClientProfile(const ClientProfile& n
     {
         QMutexLocker locker(&m_mutex);
         m_profile = newProfile;
+
+        CapturedEvents captured;
+        {
+            CaptureGuard guard(m_capture, captured);
+            pushProfileToCraneLocked(newProfile, true);
+        }
 
         QVector<TabId> tabIds = m_tabs.keys().toVector();
         std::sort(tabIds.begin(), tabIds.end());
@@ -237,7 +577,7 @@ QVector<RenderCommit> LocalVmlMockHost::syncClientProfile(const ClientProfile& n
             if (it == m_tabs.end() || !it->root.has_value()) {
                 continue;
             }
-            if (auto commit = restyleTab(it.value(), false); commit.has_value()) {
+            if (auto commit = commitCapturedStyleDiff(it.value(), captured, false); commit.has_value()) {
                 emitted.append(*commit);
             }
         }
@@ -249,7 +589,23 @@ TabId LocalVmlMockHost::createTab(const QString& initialPath) {
     TabId tabId = kInvalidTabId;
     {
         QMutexLocker locker(&m_mutex);
-        tabId = m_nextTabId++;
+        if (m_craneHost == nullptr) {
+            return kInvalidTabId;
+        }
+        crane_tab_id craneId = 0;
+        if (crane_mock_host_create_tab(m_craneHost, {nullptr, 0}, &craneId) != CRANE_MOCK_OK) {
+            return kInvalidTabId;
+        }
+        tabId = static_cast<TabId>(craneId);
+
+        const crane_viewport_metrics_t metrics{
+            static_cast<double>(m_profile.width),
+            static_cast<double>(m_profile.height),
+            m_profile.scale,
+            60.0,
+        };
+        crane_mock_host_set_viewport(m_craneHost, craneId, metrics);
+
         TabState state;
         state.id = tabId;
         m_tabs.insert(tabId, std::move(state));
@@ -262,6 +618,9 @@ TabId LocalVmlMockHost::createTab(const QString& initialPath) {
 
 void LocalVmlMockHost::closeTab(TabId tabId) {
     QMutexLocker locker(&m_mutex);
+    if (m_craneHost != nullptr) {
+        crane_mock_host_close_tab(m_craneHost, tabId);
+    }
     m_tabs.remove(tabId);
     for (auto it = m_pendingDialogs.begin(); it != m_pendingDialogs.end();) {
         if (it.value().request.tabId == tabId) {
@@ -291,7 +650,7 @@ bool LocalVmlMockHost::navigate(TabId tabId, const QString& path) {
     tab.history.append(path);
     tab.historyIndex = static_cast<int>(tab.history.size()) - 1;
 
-    return loadPathIntoTab(tabId, path);
+    return loadPathIntoTab(tabId, path, 0u);
 }
 
 bool LocalVmlMockHost::goBack(TabId tabId) {
@@ -302,7 +661,7 @@ bool LocalVmlMockHost::goBack(TabId tabId) {
     }
     --it->historyIndex;
     const QString targetPath = it->history[it->historyIndex];
-    return loadPathIntoTab(tabId, targetPath);
+    return loadPathIntoTab(tabId, targetPath, 2u);
 }
 
 bool LocalVmlMockHost::goForward(TabId tabId) {
@@ -313,7 +672,7 @@ bool LocalVmlMockHost::goForward(TabId tabId) {
     }
     ++it->historyIndex;
     const QString targetPath = it->history[it->historyIndex];
-    return loadPathIntoTab(tabId, targetPath);
+    return loadPathIntoTab(tabId, targetPath, 2u);
 }
 
 bool LocalVmlMockHost::reload(TabId tabId) {
@@ -323,7 +682,7 @@ bool LocalVmlMockHost::reload(TabId tabId) {
         return false;
     }
     const QString targetPath = it->history[it->historyIndex];
-    return loadPathIntoTab(tabId, targetPath);
+    return loadPathIntoTab(tabId, targetPath, 2u);
 }
 
 bool LocalVmlMockHost::popToRoot(TabId tabId) {
@@ -335,7 +694,7 @@ bool LocalVmlMockHost::popToRoot(TabId tabId) {
     const QString rootPath = it->history.first();
     it->history = QStringList{rootPath};
     it->historyIndex = 0;
-    return loadPathIntoTab(tabId, rootPath);
+    return loadPathIntoTab(tabId, rootPath, 5u);
 }
 
 bool LocalVmlMockHost::canGoBack(TabId tabId) const {
@@ -411,14 +770,16 @@ std::optional<RenderCommit> LocalVmlMockHost::emitOps(TabId tabId, const QVector
     {
         QMutexLocker locker(&m_mutex);
         auto it = m_tabs.find(tabId);
-        if (it == m_tabs.end()) {
+        if (it == m_tabs.end() || m_craneHost == nullptr) {
             return std::nullopt;
         }
         TabState& tab = it.value();
 
-        // Clone live DOM state so validation & application are strictly atomic.
+        // Clone live DOM state so validation & translation to Crane wire ops are strictly atomic.
         std::optional<SubtreeNode> workingRoot = tab.root;
         QHash<NodeId, SubtreeNode> workingDetached = tab.detachedNodes;
+        QVector<detail::WireRenderOp> wireOps;
+        wireOps.reserve(ops.size());
         bool sawReplaceRoot = false;
 
         for (const RenderOp& op : ops) {
@@ -429,6 +790,12 @@ std::optional<RenderCommit> LocalVmlMockHost::emitOps(TabId tabId, const QVector
                     workingRoot = payload.root;
                     workingDetached.clear();
                     sawReplaceRoot = true;
+
+                    detail::WireRenderOp wop;
+                    wop.tag = detail::WireRenderOp::Tag::ResetDocument;
+                    wop.subtree = detail::toWireSubtreeNode(payload.root);
+                    normalizeWireInlineStyles(wop.subtree);
+                    wireOps.append(std::move(wop));
                 } else if constexpr (std::is_same_v<T, CreateNodeOp>) {
                     if (payload.node.id == kInvalidNodeId
                         || existsAnywhere(workingRoot, workingDetached, payload.node.id)) {
@@ -448,6 +815,7 @@ std::optional<RenderCommit> LocalVmlMockHost::emitOps(TabId tabId, const QVector
                     }
 
                     std::optional<SubtreeNode> childNode;
+                    bool wasMovedFromTree = false;
                     if (payload.node.has_value()) {
                         if (payload.node->id == kInvalidNodeId
                             || existsAnywhere(workingRoot, workingDetached, payload.node->id)) {
@@ -465,14 +833,38 @@ std::optional<RenderCommit> LocalVmlMockHost::emitOps(TabId tabId, const QVector
                             return;
                         }
                         childNode = extractNodeById(*workingRoot, payload.childId);
-                        // Re-acquire parent pointer after vector mutation.
                         parent = workingRoot->findById(payload.parentId);
+                        wasMovedFromTree = true;
                     }
 
                     if (!childNode.has_value() || parent == nullptr) {
                         ok = false;
                         return;
                     }
+
+                    std::optional<uint64_t> prevSiblingId;
+                    if (payload.index < 0 || payload.index >= parent->children.size()) {
+                        if (!parent->children.isEmpty()) {
+                            prevSiblingId = parent->children.back().id;
+                        }
+                    } else if (payload.index > 0) {
+                        prevSiblingId = parent->children[payload.index - 1].id;
+                    }
+
+                    if (wasMovedFromTree) {
+                        detail::WireRenderOp rmOp;
+                        rmOp.tag = detail::WireRenderOp::Tag::RemoveNode;
+                        rmOp.nodeId = childNode->id;
+                        wireOps.append(std::move(rmOp));
+                    }
+
+                    detail::WireRenderOp insOp;
+                    insOp.tag = detail::WireRenderOp::Tag::InsertSubtree;
+                    insOp.parentId = payload.parentId;
+                    insOp.optionalNodeId = prevSiblingId;
+                    insOp.subtree = detail::toWireSubtreeNode(*childNode);
+                    normalizeWireInlineStyles(insOp.subtree);
+                    wireOps.append(std::move(insOp));
 
                     if (payload.index < 0 || payload.index >= parent->children.size()) {
                         parent->children.append(std::move(*childNode));
@@ -488,6 +880,10 @@ std::optional<RenderCommit> LocalVmlMockHost::emitOps(TabId tabId, const QVector
                         ok = false;
                         return;
                     }
+                    detail::WireRenderOp wop;
+                    wop.tag = detail::WireRenderOp::Tag::RemoveNode;
+                    wop.nodeId = payload.nodeId;
+                    wireOps.append(std::move(wop));
                 } else if constexpr (std::is_same_v<T, SetAttributeOp>) {
                     SubtreeNode* target = findMutableNode(workingRoot, workingDetached, payload.nodeId);
                     if (target == nullptr) {
@@ -495,6 +891,17 @@ std::optional<RenderCommit> LocalVmlMockHost::emitOps(TabId tabId, const QVector
                         return;
                     }
                     target->attributes.insert(payload.name, payload.value);
+                    if (!workingDetached.contains(payload.nodeId)) {
+                        detail::WireRenderOp wop;
+                        wop.tag = detail::WireRenderOp::Tag::SetAttribute;
+                        wop.nodeId = payload.nodeId;
+                        wop.name = payload.name;
+                        wop.value = (payload.name == QLatin1StringView("style")
+                                     && payload.value.contains(QLatin1StringView("attr("), Qt::CaseInsensitive))
+                            ? detail::normalizeUntypedVssAttrCalls(payload.value)
+                            : payload.value;
+                        wireOps.append(std::move(wop));
+                    }
                 } else if constexpr (std::is_same_v<T, RemoveAttributeOp>) {
                     SubtreeNode* target = findMutableNode(workingRoot, workingDetached, payload.nodeId);
                     if (target == nullptr) {
@@ -502,6 +909,13 @@ std::optional<RenderCommit> LocalVmlMockHost::emitOps(TabId tabId, const QVector
                         return;
                     }
                     target->attributes.remove(payload.name);
+                    if (!workingDetached.contains(payload.nodeId)) {
+                        detail::WireRenderOp wop;
+                        wop.tag = detail::WireRenderOp::Tag::RemoveAttribute;
+                        wop.nodeId = payload.nodeId;
+                        wop.name = payload.name;
+                        wireOps.append(std::move(wop));
+                    }
                 } else if constexpr (std::is_same_v<T, SetTextOp>) {
                     SubtreeNode* target = findMutableNode(workingRoot, workingDetached, payload.nodeId);
                     if (target == nullptr) {
@@ -509,6 +923,13 @@ std::optional<RenderCommit> LocalVmlMockHost::emitOps(TabId tabId, const QVector
                         return;
                     }
                     target->text = payload.text;
+                    if (!workingDetached.contains(payload.nodeId)) {
+                        detail::WireRenderOp wop;
+                        wop.tag = detail::WireRenderOp::Tag::SetText;
+                        wop.nodeId = payload.nodeId;
+                        wop.value = payload.text;
+                        wireOps.append(std::move(wop));
+                    }
                 } else if constexpr (std::is_same_v<T, SetInternedStylesOp>) {
                     if (!existsAnywhere(workingRoot, workingDetached, payload.nodeId)) {
                         ok = false;
@@ -525,7 +946,21 @@ std::optional<RenderCommit> LocalVmlMockHost::emitOps(TabId tabId, const QVector
             }
         }
 
-        // All ops validated and applied cleanly: commit mutated DOM atomically.
+        // Dispatch translated structural ops to Crane and capture its incremental VSS diff.
+        CapturedEvents captured;
+        if (!wireOps.isEmpty()) {
+            detail::WireEncoder opsEnc;
+            opsEnc.writeU32(static_cast<uint32_t>(wireOps.size()));
+            for (const auto& wop : wireOps) {
+                opsEnc.writeRenderOp(wop);
+            }
+            CaptureGuard guard(m_capture, captured);
+            if (crane_mock_host_emit_ops(m_craneHost, tabId, opsEnc.view(), false, 0, nullptr) != CRANE_MOCK_OK) {
+                return std::nullopt;
+            }
+        }
+
+        // Commit mutated DOM atomically.
         tab.root = std::move(workingRoot);
         tab.detachedNodes = std::move(workingDetached);
 
@@ -558,22 +993,18 @@ std::optional<RenderCommit> LocalVmlMockHost::emitOps(TabId tabId, const QVector
         committed.ops = ops;
         committed.title = tab.title;
         committed.meta = tab.meta;
-        committed.fontFaces = tab.headFontFaces;
+        committed.fontFaces = mergeFontFaces(tab.headFontFaces, captured.fontFaces);
+        committed.diagnostics = captured.diagnostics;
 
         if (tab.root.has_value()) {
-            const LocalVssEngine engine(m_capabilities);
+            QHash<NodeId, QStringList> nextStyles = sawReplaceRoot
+                ? QHash<NodeId, QStringList>{}
+                : tab.resolvedModifiersByNode;
+            applyCapturedStyleCommits(tabId, captured.commits, nextStyles);
+
             const QHash<NodeId, QStringList>* prevPtr = sawReplaceRoot ? nullptr : &tab.resolvedModifiersByNode;
-            VssEngineResult vss = engine.evaluate(
-                *tab.root,
-                tab.parsedStylesheet,
-                m_profile,
-                tab.evalState,
-                prevPtr);
-            tab.resolvedModifiersByNode = std::move(vss.resolvedModifiersByNode);
-            committed.styleTable = std::move(vss.styleTable);
-            committed.ops.append(vss.styleOps);
-            committed.diagnostics.append(vss.diagnostics);
-            committed.fontFaces = mergeFontFaces(tab.headFontFaces, vss.activeFontFaces);
+            internStyleOpsFromMap(*tab.root, nextStyles, prevPtr, committed.styleTable, committed.ops);
+            tab.resolvedModifiersByNode = std::move(nextStyles);
         } else {
             tab.resolvedModifiersByNode.clear();
         }
@@ -590,11 +1021,23 @@ std::optional<RenderCommit> LocalVmlMockHost::setFocusedNode(
     std::optional<NodeId> nodeId) {
     QMutexLocker locker(&m_mutex);
     auto it = m_tabs.find(tabId);
-    if (it == m_tabs.end()) {
+    if (it == m_tabs.end() || m_craneHost == nullptr) {
         return std::nullopt;
     }
     it->evalState.focusedNodeId = nodeId;
-    return restyleTab(it.value(), false);
+
+    detail::WireInputEvent ev;
+    ev.tag = detail::WireInputEvent::Tag::Focus;
+    ev.optionalNodeId = nodeId.has_value() ? std::optional<uint64_t>(*nodeId) : std::nullopt;
+    detail::WireEncoder enc;
+    enc.writeInputEvent(ev);
+
+    CapturedEvents captured;
+    {
+        CaptureGuard guard(m_capture, captured);
+        crane_mock_host_dispatch_input(m_craneHost, tabId, enc.view());
+    }
+    return commitCapturedStyleDiff(it.value(), captured, false);
 }
 
 std::optional<RenderCommit> LocalVmlMockHost::setHoveredNode(
@@ -603,7 +1046,7 @@ std::optional<RenderCommit> LocalVmlMockHost::setHoveredNode(
     bool hovered) {
     QMutexLocker locker(&m_mutex);
     auto it = m_tabs.find(tabId);
-    if (it == m_tabs.end()) {
+    if (it == m_tabs.end() || m_craneHost == nullptr) {
         return std::nullopt;
     }
     if (hovered) {
@@ -611,7 +1054,20 @@ std::optional<RenderCommit> LocalVmlMockHost::setHoveredNode(
     } else {
         it->evalState.hoveredNodeIds.remove(nodeId);
     }
-    return restyleTab(it.value(), false);
+
+    detail::WireInputEvent ev;
+    ev.tag = detail::WireInputEvent::Tag::Hover;
+    ev.nodeId = nodeId;
+    ev.flag = hovered;
+    detail::WireEncoder enc;
+    enc.writeInputEvent(ev);
+
+    CapturedEvents captured;
+    {
+        CaptureGuard guard(m_capture, captured);
+        crane_mock_host_dispatch_input(m_craneHost, tabId, enc.view());
+    }
+    return commitCapturedStyleDiff(it.value(), captured, false);
 }
 
 std::optional<RenderCommit> LocalVmlMockHost::setActiveNode(
@@ -620,7 +1076,7 @@ std::optional<RenderCommit> LocalVmlMockHost::setActiveNode(
     bool active) {
     QMutexLocker locker(&m_mutex);
     auto it = m_tabs.find(tabId);
-    if (it == m_tabs.end()) {
+    if (it == m_tabs.end() || m_craneHost == nullptr) {
         return std::nullopt;
     }
     if (active) {
@@ -628,7 +1084,32 @@ std::optional<RenderCommit> LocalVmlMockHost::setActiveNode(
     } else {
         it->evalState.activeNodeIds.remove(nodeId);
     }
-    return restyleTab(it.value(), false);
+
+    uint32_t bits = 0;
+    if (it->evalState.focusedNodeId.has_value() && *it->evalState.focusedNodeId == nodeId) {
+        bits |= detail::InteractionBits::kFocus;
+    }
+    if (it->evalState.hoveredNodeIds.contains(nodeId)) {
+        bits |= detail::InteractionBits::kHover;
+    }
+    if (it->evalState.activeNodeIds.contains(nodeId)) {
+        bits |= detail::InteractionBits::kActive;
+    }
+
+    detail::WireRenderOp wop;
+    wop.tag = detail::WireRenderOp::Tag::SetInteractionStates;
+    wop.nodeId = nodeId;
+    wop.interactionStates = bits;
+    detail::WireEncoder opsEnc;
+    opsEnc.writeU32(1u);
+    opsEnc.writeRenderOp(wop);
+
+    CapturedEvents captured;
+    {
+        CaptureGuard guard(m_capture, captured);
+        (void)crane_mock_host_emit_ops(m_craneHost, tabId, opsEnc.view(), false, 0, nullptr);
+    }
+    return commitCapturedStyleDiff(it.value(), captured, false);
 }
 
 void LocalVmlMockHost::setInputHandler(InputEventHandler handler) {
@@ -641,13 +1122,25 @@ void LocalVmlMockHost::dispatchInputEvent(const InputEvent& event) {
         if (event.focused) {
             setFocusedNode(event.tabId, event.nodeId);
         } else {
-            QMutexLocker locker(&m_mutex);
-            if (auto it = m_tabs.find(event.tabId); it != m_tabs.end()) {
-                if (it->evalState.focusedNodeId == event.nodeId) {
-                    it->evalState.focusedNodeId.reset();
-                    restyleTab(it.value(), false);
+            bool shouldClear = false;
+            {
+                QMutexLocker locker(&m_mutex);
+                if (const auto it = m_tabs.constFind(event.tabId); it != m_tabs.cend()) {
+                    shouldClear = (it->evalState.focusedNodeId == event.nodeId);
                 }
             }
+            if (shouldClear) {
+                setFocusedNode(event.tabId, std::nullopt);
+            }
+        }
+    } else {
+        QMutexLocker locker(&m_mutex);
+        if (m_craneHost != nullptr && m_tabs.contains(event.tabId)) {
+            detail::WireEncoder enc;
+            enc.writeInputEvent(toWireInputEvent(event));
+            CapturedEvents discarded;
+            CaptureGuard guard(m_capture, discarded);
+            crane_mock_host_dispatch_input(m_craneHost, event.tabId, enc.view());
         }
     }
 
@@ -682,6 +1175,24 @@ quint64 LocalVmlMockHost::requestDialog(
         req.confirmLabel = confirmLabel;
         req.cancelLabel = cancelLabel;
         m_pendingDialogs.insert(req.requestId, PendingDialog{req, std::move(perRequestCallback)});
+
+        if (m_craneHost != nullptr && m_tabs.contains(tabId)) {
+            detail::WireDialogRequest wreq;
+            wreq.id = req.requestId;
+            wreq.tabId = tabId;
+            switch (kind) {
+            case DialogKind::Alert: wreq.kind = 0u; break;
+            case DialogKind::Confirm: wreq.kind = 1u; break;
+            case DialogKind::Prompt: wreq.kind = 2u; break;
+            }
+            wreq.message = message;
+            wreq.defaultText = defaultText;
+            detail::WireEncoder enc;
+            enc.writeDialogRequest(wreq);
+            CapturedEvents discarded;
+            CaptureGuard guard(m_capture, discarded);
+            crane_mock_host_emit_dialog(m_craneHost, enc.view());
+        }
     }
     notifyDialogRequest(req);
     return req.requestId;
@@ -701,6 +1212,15 @@ bool LocalVmlMockHost::respondDialog(const DialogResponse& response) {
         }
         perRequestCallback = std::move(it.value().callback);
         m_pendingDialogs.erase(it);
+
+        if (m_craneHost != nullptr) {
+            detail::WireDialogResponse wresp;
+            wresp.accepted = normalized.accepted;
+            wresp.text = normalized.inputText;
+            detail::WireEncoder enc;
+            enc.writeDialogResponse(wresp);
+            crane_mock_host_respond_dialog(m_craneHost, normalized.requestId, enc.view());
+        }
     }
     notifyDialogResponse(normalized, std::move(perRequestCallback));
     return true;
@@ -785,7 +1305,7 @@ void LocalVmlMockHost::removeConnectionStateListener(quint64 token) {
     m_connectionStateListeners.remove(token);
 }
 
-bool LocalVmlMockHost::loadPathIntoTab(TabId tabId, const QString& path) {
+bool LocalVmlMockHost::loadPathIntoTab(TabId tabId, const QString& path, uint8_t presentationHint) {
     notifyNavigation(NavigationEvent{tabId, NavigationEventKind::Started, path, 0, false, {}});
 
     auto tabIt = m_tabs.find(tabId);
@@ -795,10 +1315,10 @@ bool LocalVmlMockHost::loadPathIntoTab(TabId tabId, const QString& path) {
     TabState& tab = tabIt.value();
 
     // Offline path: check PWA cache first, fall back to Disconnected lifecycle template on miss.
-    if (m_simulatedOffline) {
+    if (isSimulatedOffline()) {
         setConnectionStateLocked(ConnectionState::Disconnected);
         if (const auto cacheIt = m_cache.constFind(path); cacheIt != m_cache.cend()) {
-            return renderDocumentIntoTab(tab, cacheIt->body, path, 200, true);
+            return renderDocumentIntoTab(tab, cacheIt->body, path, 200, true, presentationHint);
         }
         renderLifecycleFallbackIntoTab(
             tab,
@@ -868,9 +1388,18 @@ bool LocalVmlMockHost::loadPathIntoTab(TabId tabId, const QString& path) {
     setConnectionStateLocked(ConnectionState::Connected);
     if (response.cacheable && response.statusCode == 200) {
         m_cache.insert(path, CachedEntry{response.contentType, response.body});
+        if (m_craneHost != nullptr) {
+            const QByteArray pathUtf8 = path.toUtf8();
+            const QByteArray vmlUtf8 = detail::normalizeVmlInlineStyleAttrCalls(response.body).toUtf8();
+            (void)crane_mock_host_register_route(
+                m_craneHost,
+                detail::asCraneBytes(pathUtf8),
+                detail::asCraneBytes(vmlUtf8),
+                true);
+        }
     }
 
-    return renderDocumentIntoTab(tab, response.body, path, response.statusCode, false);
+    return renderDocumentIntoTab(tab, response.body, path, response.statusCode, false, presentationHint);
 }
 
 bool LocalVmlMockHost::renderDocumentIntoTab(
@@ -878,94 +1407,130 @@ bool LocalVmlMockHost::renderDocumentIntoTab(
     const QString& vmlBody,
     const QString& path,
     int statusCode,
-    bool fromCache) {
-    const VmlParseResult parsed = VmlParser::parse(vmlBody, 1);
-    if (!parsed.ok || !parsed.document.has_value()) {
-        QString errMsg = QStringLiteral("Failed to parse VML for '%1'.").arg(path);
-        if (!parsed.diagnostics.isEmpty()) {
-            errMsg = parsed.diagnostics.first().message;
-        }
+    bool fromCache,
+    uint8_t presentationHint) {
+    if (m_craneHost == nullptr) {
+        return false;
+    }
+
+    QVector<Diagnostic> diagnostics;
+    QString doctype;
+    if (!detail::validateQtVmlDoctypeProlog(vmlBody, doctype, diagnostics)) {
+        const QString errMsg = diagnostics.isEmpty()
+            ? QStringLiteral("Invalid VML doctype for '%1'.").arg(path)
+            : diagnostics.first().message;
         renderLifecycleFallbackIntoTab(tab, LifecycleTemplateKind::Error, path, 500, errMsg);
         return false;
     }
 
-    const ParsedVmlDocument& doc = *parsed.document;
+    const QString normalizedVml = detail::normalizeVmlInlineStyleAttrCalls(vmlBody);
+    const QByteArray pathUtf8 = path.toUtf8();
+    const QByteArray vmlUtf8 = normalizedVml.toUtf8();
+
+    if (fromCache) {
+        // Ensure Crane's offline route cache holds the exact cached body before offline load_vml_ex.
+        (void)crane_mock_host_register_route(
+            m_craneHost,
+            detail::asCraneBytes(pathUtf8),
+            detail::asCraneBytes(vmlUtf8),
+            true);
+    }
+
+    CapturedEvents captured;
+    detail::OwnedCraneBytes commitWire;
+    crane_mock_status status = CRANE_MOCK_ERR_INTERNAL;
+    {
+        CaptureGuard guard(m_capture, captured);
+        status = crane_mock_host_load_vml_ex(
+            m_craneHost,
+            tab.id,
+            detail::asCraneBytes(pathUtf8),
+            detail::asCraneBytes(vmlUtf8),
+            presentationHint,
+            commitWire.outPtr());
+    }
+
+    if (status != CRANE_MOCK_OK || commitWire.empty()) {
+        renderLifecycleFallbackIntoTab(
+            tab,
+            LifecycleTemplateKind::Error,
+            path,
+            500,
+            QStringLiteral("Failed to parse VML for '%1'.").arg(path));
+        return false;
+    }
+
+    detail::WireDecoder dec(commitWire.view());
+    detail::WireRenderCommit wireCommit;
+    if (!dec.readRenderCommit(wireCommit)) {
+        renderLifecycleFallbackIntoTab(
+            tab,
+            LifecycleTemplateKind::Error,
+            path,
+            500,
+            QStringLiteral("Failed to decode Crane commit for '%1'.").arg(path));
+        return false;
+    }
+
+    const detail::WireSubtreeNode* resetTree = nullptr;
+    for (const auto& op : wireCommit.ops) {
+        if (op.tag == detail::WireRenderOp::Tag::ResetDocument) {
+            resetTree = &op.subtree;
+            break;
+        }
+    }
+    if (resetTree == nullptr) {
+        renderLifecycleFallbackIntoTab(
+            tab,
+            LifecycleTemplateKind::Error,
+            path,
+            500,
+            QStringLiteral("Crane commit missing ResetDocument op for '%1'.").arg(path));
+        return false;
+    }
+
+    ParsedVmlDocument doc;
+    QHash<NodeId, QStringList> resolvedStyles;
+    if (!detail::extractVmlDocumentFromWire(
+            *resetTree,
+            1,
+            doctype,
+            doc,
+            diagnostics,
+            &resolvedStyles)) {
+        const QString errMsg = diagnostics.isEmpty()
+            ? QStringLiteral("Failed to extract VML document for '%1'.").arg(path)
+            : diagnostics.first().message;
+        renderLifecycleFallbackIntoTab(tab, LifecycleTemplateKind::Error, path, 500, errMsg);
+        return false;
+    }
 
     // Update 4-tier lifecycle store from <head> (replacing live templates and persisting).
     m_lifecycleTemplates.updateFromHead(doc.head.lifecycleTemplates, true);
 
-    QVector<Diagnostic> diagnostics = parsed.diagnostics;
-    QVector<VssStylesheetInput> styleInputs;
-
-    for (const auto& source : doc.head.styleSources) {
-        if (source.isInline()) {
-            const auto& inl = source.asInline();
-            styleInputs.append(VssStylesheetInput{
-                QStringLiteral("<inline>"),
-                inl.type,
-                inl.media,
-                inl.content,
-            });
-        } else if (source.isLink()) {
-            const auto& link = source.asLink();
-            if (!link.type.isEmpty()) {
-                const auto linkTypeStatus = classifyStylesheetContentType(link.type, m_capabilities.dialect());
-                if (linkTypeStatus == StylesheetContentTypeStatus::DialectMismatch) {
-                    diagnostics.append(Diagnostic{
-                        DiagnosticSeverity::Info,
-                        QStringLiteral("VSS_DIALECT_MISMATCH"),
-                        QStringLiteral("Skipping linked stylesheet '%1' with mismatched type '%2'.")
-                            .arg(link.href, link.type),
-                        std::nullopt,
-                    });
-                    continue;
-                }
-            }
-
-            const auto sheetIt = m_stylesheets.constFind(link.href);
-            if (sheetIt == m_stylesheets.cend()) {
+    // Emit Info diagnostics for any foreign-dialect <link> skipped by Crane.
+    for (const auto& link : doc.head.links) {
+        if (link.isStylesheet() && !link.type.isEmpty()) {
+            if (classifyStylesheetContentType(link.type, m_capabilities.dialect())
+                == StylesheetContentTypeStatus::DialectMismatch) {
                 diagnostics.append(Diagnostic{
-                    DiagnosticSeverity::Warning,
-                    QStringLiteral("VSS_STYLESHEET_NOT_FOUND"),
-                    QStringLiteral("Linked stylesheet '%1' not registered.").arg(link.href),
+                    DiagnosticSeverity::Info,
+                    QStringLiteral("VSS_DIALECT_MISMATCH"),
+                    QStringLiteral("Skipping linked stylesheet '%1' with mismatched type '%2'.")
+                        .arg(link.href, link.type),
                     std::nullopt,
                 });
-                continue;
             }
-
-            const QString effectiveType = sheetIt->contentType.isEmpty() ? link.type : sheetIt->contentType;
-            styleInputs.append(VssStylesheetInput{
-                link.href,
-                effectiveType,
-                link.media,
-                sheetIt->body,
-            });
         }
     }
-
-    const StylesheetFetcher fetcher = [this](const QString& url) -> std::optional<VssFetchedStylesheet> {
-        const auto it = m_stylesheets.constFind(url);
-        if (it == m_stylesheets.cend()) {
-            return std::nullopt;
-        }
-        return VssFetchedStylesheet{it->contentType, it->body};
-    };
-
-    ParsedVssStylesheet parsedVss = LocalVssParser::parseMultiple(
-        styleInputs,
-        fetcher,
-        m_capabilities.dialect());
-
-    const LocalVssEngine engine(m_capabilities);
-    VssEngineResult vss = engine.evaluate(doc.root, parsedVss, m_profile, {}, nullptr);
+    diagnostics.append(captured.diagnostics);
 
     tab.root = doc.root;
     tab.detachedNodes.clear();
-    tab.parsedStylesheet = std::move(parsedVss);
     tab.headFontFaces = doc.head.fontFaces;
     tab.title = doc.head.title;
     tab.meta = doc.head.meta;
-    tab.resolvedModifiersByNode = std::move(vss.resolvedModifiersByNode);
+    tab.resolvedModifiersByNode = resolvedStyles;
     tab.evalState = {};
     tab.lastLifecycleTemplate.reset();
 
@@ -973,11 +1538,9 @@ bool LocalVmlMockHost::renderDocumentIntoTab(
     commit.tabId = tab.id;
     commit.revision = ++tab.revision;
     commit.ops.append(RenderOp::replaceRoot(doc.root));
-    commit.ops.append(vss.styleOps);
-    commit.styleTable = std::move(vss.styleTable);
+    internStyleOpsFromMap(doc.root, resolvedStyles, nullptr, commit.styleTable, commit.ops);
     commit.diagnostics = std::move(diagnostics);
-    commit.diagnostics.append(vss.diagnostics);
-    commit.fontFaces = mergeFontFaces(tab.headFontFaces, vss.activeFontFaces);
+    commit.fontFaces = mergeFontFaces(tab.headFontFaces, captured.fontFaces);
     commit.title = tab.title;
     commit.meta = tab.meta;
 
@@ -1009,10 +1572,22 @@ void LocalVmlMockHost::renderLifecycleFallbackIntoTab(
     if (shouldReplaceRoot && resolved.parsedRoot.has_value()) {
         tab.root = *resolved.parsedRoot;
         tab.detachedNodes.clear();
-        tab.parsedStylesheet = {};
         tab.headFontFaces.clear();
         tab.resolvedModifiersByNode.clear();
         tab.evalState = {};
+
+        // Keep Crane's live MutableTree synchronized with the fallback root.
+        if (m_craneHost != nullptr) {
+            detail::WireRenderOp resetOp;
+            resetOp.tag = detail::WireRenderOp::Tag::ResetDocument;
+            resetOp.subtree = detail::toWireSubtreeNode(*resolved.parsedRoot);
+            detail::WireEncoder opsEnc;
+            opsEnc.writeU32(1u);
+            opsEnc.writeRenderOp(resetOp);
+            CapturedEvents discarded;
+            CaptureGuard guard(m_capture, discarded);
+            (void)crane_mock_host_emit_ops(m_craneHost, tab.id, opsEnc.view(), false, 0, nullptr);
+        }
 
         RenderCommit commit;
         commit.tabId = tab.id;
@@ -1039,34 +1614,39 @@ void LocalVmlMockHost::renderLifecycleFallbackIntoTab(
     });
 }
 
-std::optional<RenderCommit> LocalVmlMockHost::restyleTab(TabState& tab, bool forceEmit) {
+std::optional<RenderCommit> LocalVmlMockHost::commitCapturedStyleDiff(
+    TabState& tab,
+    const CapturedEvents& captured,
+    bool forceEmit) {
     if (!tab.root.has_value()) {
         return std::nullopt;
     }
 
-    const LocalVssEngine engine(m_capabilities);
-    VssEngineResult vss = engine.evaluate(
-        *tab.root,
-        tab.parsedStylesheet,
-        m_profile,
-        tab.evalState,
-        &tab.resolvedModifiersByNode);
+    QHash<NodeId, QStringList> nextStyles = tab.resolvedModifiersByNode;
+    applyCapturedStyleCommits(tab.id, captured.commits, nextStyles);
 
-    const QVector<FontFaceDescriptor> mergedFaces = mergeFontFaces(tab.headFontFaces, vss.activeFontFaces);
+    QStringList styleTable;
+    QVector<RenderOp> styleOps;
+    internStyleOpsFromMap(*tab.root, nextStyles, &tab.resolvedModifiersByNode, styleTable, styleOps);
+
+    QVector<FontFaceDescriptor> existingFaces = tab.lastCommit.has_value()
+        ? tab.lastCommit->fontFaces
+        : tab.headFontFaces;
+    const QVector<FontFaceDescriptor> mergedFaces = mergeFontFaces(existingFaces, captured.fontFaces);
     const bool fontFacesChanged = !tab.lastCommit.has_value() || (tab.lastCommit->fontFaces != mergedFaces);
 
-    if (!forceEmit && vss.styleOps.isEmpty() && !fontFacesChanged) {
+    if (!forceEmit && styleOps.isEmpty() && !fontFacesChanged) {
         return std::nullopt;
     }
 
-    tab.resolvedModifiersByNode = std::move(vss.resolvedModifiersByNode);
+    tab.resolvedModifiersByNode = std::move(nextStyles);
 
     RenderCommit commit;
     commit.tabId = tab.id;
     commit.revision = ++tab.revision;
-    commit.ops = std::move(vss.styleOps);
-    commit.styleTable = std::move(vss.styleTable);
-    commit.diagnostics = std::move(vss.diagnostics);
+    commit.ops = std::move(styleOps);
+    commit.styleTable = std::move(styleTable);
+    commit.diagnostics = captured.diagnostics;
     commit.fontFaces = mergedFaces;
     commit.title = tab.title;
     commit.meta = tab.meta;
