@@ -12,13 +12,16 @@ Item {
                                         ? session.lifecycleTemplateVariant
                                         : ({ active: false })
     readonly property bool isOpen: Boolean(templateData && templateData.active)
+    readonly property bool isReplacePresentation: templateData && String(templateData.presentation || "") === "replace"
 
     visible: isOpen
     z: 90
 
     Rectangle {
         anchors.fill: parent
-        color: theme.isDark ? "#cc0c0d14" : "#b3eef2f9"
+        color: lifecycleRoot.isReplacePresentation
+               ? theme.windowBg
+               : (theme.isDark ? "#cc0c0d14" : "#b3eef2f9")
 
         MouseArea {
             anchors.fill: parent
@@ -27,13 +30,15 @@ Item {
 
     Rectangle {
         anchors.centerIn: parent
-        width: Math.min(parent.width - 48, 500)
+        width: lifecycleRoot.isReplacePresentation
+               ? Math.min(parent.width - 36, 620)
+               : Math.min(parent.width - 48, 500)
         implicitHeight: overlayCol.implicitHeight + 44
         height: implicitHeight
         radius: 14
         color: theme.surfaceElevated
         border.width: 1
-        border.color: theme.warning
+        border.color: lifecycleRoot.isReplacePresentation ? theme.danger : theme.warning
 
         ColumnLayout {
             id: overlayCol
@@ -77,8 +82,26 @@ Item {
                         text: lifecycleRoot.templateData.kind
                               ? String(lifecycleRoot.templateData.kind).toUpperCase()
                               : "DISCONNECTED"
-                        color: theme.warning
+                        color: lifecycleRoot.isReplacePresentation ? theme.danger : theme.warning
                         font.pixelSize: 10
+                        font.weight: Font.DemiBold
+                    }
+                }
+
+                Rectangle {
+                    radius: 6
+                    color: theme.surfaceBg
+                    border.width: 1
+                    border.color: theme.border
+                    implicitWidth: presBadge.implicitWidth + 12
+                    implicitHeight: presBadge.implicitHeight + 6
+
+                    Text {
+                        id: presBadge
+                        anchors.centerIn: parent
+                        text: lifecycleRoot.isReplacePresentation ? "REPLACE (STORE PRESERVED)" : "OVERLAY"
+                        color: theme.textMuted
+                        font.pixelSize: 9
                         font.weight: Font.DemiBold
                     }
                 }
@@ -86,15 +109,18 @@ Item {
                 Item { Layout.fillWidth: true }
             }
 
-            FyreNodeView {
+            Loader {
                 Layout.fillWidth: true
-                session: lifecycleRoot.session
-                theme: lifecycleRoot.theme
-                nodeId: 0
-                staticNodeData: lifecycleRoot.templateData && lifecycleRoot.templateData.root
-                                ? lifecycleRoot.templateData.root
-                                : ({})
-                parentOrientation: "vertical"
+                active: lifecycleRoot.isOpen
+                sourceComponent: FyreNodeView {
+                    session: lifecycleRoot.session
+                    theme: lifecycleRoot.theme
+                    nodeId: 0
+                    staticNodeData: lifecycleRoot.templateData && lifecycleRoot.templateData.root
+                                    ? lifecycleRoot.templateData.root
+                                    : ({})
+                    parentOrientation: "vertical"
+                }
             }
 
             RowLayout {

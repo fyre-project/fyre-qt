@@ -11,6 +11,7 @@ Item {
     readonly property var dialogData: session && session.activeDialog ? session.activeDialog : ({ active: false })
     readonly property bool isOpen: Boolean(dialogData && dialogData.active)
     readonly property string kind: dialogData && dialogData.kind ? String(dialogData.kind) : "alert"
+    readonly property int queueCount: session ? Number(session.pendingDialogCount || 0) : 0
 
     visible: isOpen
     z: 100
@@ -19,6 +20,12 @@ Item {
         if (isOpen && kind === "prompt") {
             promptInput.text = dialogData.defaultText ? String(dialogData.defaultText) : ""
             promptInput.forceActiveFocus()
+        }
+    }
+
+    onDialogDataChanged: {
+        if (isOpen && kind === "prompt") {
+            promptInput.text = dialogData.defaultText ? String(dialogData.defaultText) : ""
         }
     }
 
@@ -46,6 +53,8 @@ Item {
         color: theme.surfaceElevated
         border.width: 1
         border.color: theme.borderFocus
+        Accessible.role: Accessible.Dialog
+        Accessible.name: dialogRoot.dialogData && dialogRoot.dialogData.title ? String(dialogRoot.dialogData.title) : "Dialog"
 
         ColumnLayout {
             id: dialogColumn
@@ -75,6 +84,25 @@ Item {
                     font.pixelSize: 16
                     font.weight: Font.DemiBold
                     wrapMode: Text.WordWrap
+                }
+
+                Rectangle {
+                    visible: dialogRoot.queueCount > 1
+                    radius: 6
+                    color: theme.surfaceBg
+                    border.width: 1
+                    border.color: theme.border
+                    implicitWidth: queueTag.implicitWidth + 12
+                    implicitHeight: queueTag.implicitHeight + 6
+
+                    Text {
+                        id: queueTag
+                        anchors.centerIn: parent
+                        text: "1 / " + dialogRoot.queueCount
+                        color: theme.textSecondary
+                        font.pixelSize: 10
+                        font.weight: Font.DemiBold
+                    }
                 }
 
                 Rectangle {

@@ -31,6 +31,34 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libs/fyre-qt/CMakeLists.txt")
     add_subdirectory(libs/fyre-qt)
 endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libs/fyre-location/CMakeLists.txt")
+    add_subdirectory(libs/fyre-location)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libs/fyre-motion/CMakeLists.txt")
+    add_subdirectory(libs/fyre-motion)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libs/fyre-notifications/CMakeLists.txt")
+    add_subdirectory(libs/fyre-notifications)
+endif()
+
+if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libs/fyre-qt/tests/fyre_capabilities_tests.cpp")
+    find_package(Qt6 6.5 REQUIRED COMPONENTS Test)
+    add_executable(fyre_capabilities_tests
+        libs/fyre-qt/tests/fyre_capabilities_tests.cpp
+    )
+    target_link_libraries(fyre_capabilities_tests
+        PRIVATE
+            fyre::location
+            fyre::motion
+            fyre::notifications
+            Qt6::Test
+            fyre_compile_options
+    )
+    add_test(NAME fyre_capabilities_tests COMMAND fyre_capabilities_tests)
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libs/fyre-showcase-kit/CMakeLists.txt")
     add_subdirectory(libs/fyre-showcase-kit)
 endif()

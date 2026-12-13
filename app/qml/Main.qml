@@ -8,9 +8,28 @@ ApplicationWindow {
 
     property bool inspectorOpen: initialInspectorOpen
     property int sourceTabIndex: 0
+    property bool lifecycleBarOpen: false
+    property bool copiedFeedback: false
 
     readonly property var theme: showcase.theme
     readonly property var activeSession: showcase.session
+    readonly property string activeSourceText: {
+        if (sourceTabIndex === 0) return showcase.currentVmlSource
+        if (sourceTabIndex === 1) return showcase.qtVssSource
+        if (sourceTabIndex === 2) return showcase.tokensVssSource
+        return showcase.currentManifestJson
+    }
+    readonly property string activeSourceKind: {
+        if (sourceTabIndex === 0) return "vml"
+        if (sourceTabIndex === 3) return "json"
+        return "vss"
+    }
+
+    Timer {
+        id: copyResetTimer
+        interval: 1400
+        onTriggered: appWindow.copiedFeedback = false
+    }
 
     width: initialWindowWidth
     height: initialWindowHeight
@@ -37,6 +56,7 @@ ApplicationWindow {
         case "offline": return "\u29B8"
         case "shield": return "\u26E8"
         case "sparkle": return "\u2605"
+        case "shapes": return "\u25C6"
         default: return "\u25CF"
         }
     }
@@ -463,6 +483,33 @@ ApplicationWindow {
                     }
 
                     Button {
+                        id: simBtn
+                        text: "Lifecycle"
+                        onClicked: appWindow.lifecycleBarOpen = !appWindow.lifecycleBarOpen
+                        leftPadding: 10
+                        rightPadding: 10
+                        topPadding: 6
+                        bottomPadding: 6
+                        contentItem: Text {
+                            text: simBtn.text
+                            color: appWindow.lifecycleBarOpen ? theme.accentText : theme.textPrimary
+                            font.pixelSize: 12
+                            font.weight: Font.DemiBold
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        background: Rectangle {
+                            implicitHeight: 30
+                            radius: 7
+                            color: appWindow.lifecycleBarOpen
+                                   ? theme.warning
+                                   : (simBtn.hovered ? theme.surfaceElevated : theme.surfaceBg)
+                            border.width: 1
+                            border.color: appWindow.lifecycleBarOpen ? theme.warning : theme.border
+                        }
+                    }
+
+                    Button {
                         id: sourceBtn
                         text: "Source"
                         onClicked: appWindow.inspectorOpen = !appWindow.inspectorOpen
@@ -524,6 +571,86 @@ ApplicationWindow {
                 }
             }
 
+            // Collapsible Lifecycle & Pressure Simulator Bar
+            Rectangle {
+                visible: appWindow.lifecycleBarOpen
+                Layout.fillWidth: true
+                Layout.preferredHeight: 42
+                color: theme.surfaceBg
+
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: 16
+                    anchors.rightMargin: 16
+                    spacing: 8
+
+                    Text {
+                        text: "LIFECYCLE SIMULATOR"
+                        color: theme.textMuted
+                        font.pixelSize: 10
+                        font.weight: Font.Bold
+                        font.family: "Menlo"
+                    }
+
+                    Repeater {
+                        model: [
+                            { label: "Online", action: "online" },
+                            { label: "Offline", action: "offline" },
+                            { label: "Connecting", action: "connecting" },
+                            { label: "503 Error", action: "error-503" },
+                            { label: "Launch", action: "launch" },
+                            { label: "Mem Warn", action: "pressure-warning" },
+                            { label: "Mem Crit", action: "pressure-critical" }
+                        ]
+                        delegate: Button {
+                            text: modelData.label
+                            onClicked: showcase.simulateLifecycleState(modelData.action)
+                            leftPadding: 9
+                            rightPadding: 9
+                            topPadding: 4
+                            bottomPadding: 4
+                            contentItem: Text {
+                                text: parent.text
+                                color: theme.textPrimary
+                                font.pixelSize: 11
+                                font.weight: Font.Medium
+                                horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter
+                            }
+                            background: Rectangle {
+                                radius: 6
+                                color: parent.hovered ? theme.surfaceElevated : theme.surfaceInput
+                                border.width: 1
+                                border.color: theme.border
+                            }
+                        }
+                    }
+
+                    Item { Layout.fillWidth: true }
+
+                    CheckBox {
+                        text: "Reduced Motion"
+                        checked: showcase.reducedMotion
+                        onToggled: showcase.setReducedMotion(checked)
+                        contentItem: Text {
+                            leftPadding: parent.indicator.width + 6
+                            text: parent.text
+                            color: theme.textSecondary
+                            font.pixelSize: 11
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                    }
+                }
+
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    height: 1
+                    color: theme.border
+                }
+            }
+
             // Stage + Collapsible Source Inspector
             RowLayout {
                 Layout.fillWidth: true
@@ -533,6 +660,7 @@ ApplicationWindow {
                 FyreView {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
+                    engine: showcase.engine
                     session: appWindow.activeSession
                     theme: appWindow.theme
                 }
@@ -540,7 +668,7 @@ ApplicationWindow {
                 // Collapsible Right-Hand Source Inspector Drawer
                 Rectangle {
                     visible: appWindow.inspectorOpen
-                    Layout.preferredWidth: 400
+                    Layout.preferredWidth: 440
                     Layout.fillHeight: true
                     color: theme.sidebarBg
 
@@ -564,20 +692,21 @@ ApplicationWindow {
 
                             RowLayout {
                                 anchors.fill: parent
-                                anchors.leftMargin: 12
-                                anchors.rightMargin: 12
-                                spacing: 6
+                                anchors.leftMargin: 10
+                                anchors.rightMargin: 10
+                                spacing: 5
 
                                 Repeater {
                                     model: [
                                         { label: "VML", mime: "text/qt+vml" },
                                         { label: "qt.vss", mime: "text/qt+vss" },
-                                        { label: "tokens.vss", mime: "text/qt+vss" }
+                                        { label: "tokens.vss", mime: "text/qt+vss" },
+                                        { label: "Manifest", mime: "application/json" }
                                     ]
                                     delegate: Rectangle {
                                         readonly property bool tabActive: appWindow.sourceTabIndex === index
-                                        implicitWidth: tabLbl.implicitWidth + 18
-                                        height: 28
+                                        implicitWidth: tabLbl.implicitWidth + 14
+                                        height: 26
                                         radius: 6
                                         color: tabActive ? theme.accent : "transparent"
 
@@ -586,7 +715,7 @@ ApplicationWindow {
                                             anchors.centerIn: parent
                                             text: modelData.label
                                             color: parent.tabActive ? theme.accentText : theme.textSecondary
-                                            font.pixelSize: 12
+                                            font.pixelSize: 11
                                             font.weight: parent.tabActive ? Font.DemiBold : Font.Normal
                                         }
 
@@ -600,11 +729,33 @@ ApplicationWindow {
 
                                 Item { Layout.fillWidth: true }
 
-                                Text {
-                                    text: appWindow.sourceTabIndex === 0 ? "text/qt+vml" : "text/qt+vss"
-                                    color: theme.textMuted
-                                    font.family: "Menlo"
-                                    font.pixelSize: 10
+                                Button {
+                                    id: copySrcBtn
+                                    text: appWindow.copiedFeedback ? "Copied!" : "Copy"
+                                    onClicked: {
+                                        if (showcase.copySourceToClipboard(appWindow.activeSourceText)) {
+                                            appWindow.copiedFeedback = true
+                                            copyResetTimer.restart()
+                                        }
+                                    }
+                                    leftPadding: 10
+                                    rightPadding: 10
+                                    topPadding: 4
+                                    bottomPadding: 4
+                                    contentItem: Text {
+                                        text: copySrcBtn.text
+                                        color: appWindow.copiedFeedback ? theme.success : theme.textPrimary
+                                        font.pixelSize: 11
+                                        font.weight: Font.DemiBold
+                                        horizontalAlignment: Text.AlignHCenter
+                                        verticalAlignment: Text.AlignVCenter
+                                    }
+                                    background: Rectangle {
+                                        radius: 6
+                                        color: copySrcBtn.hovered ? theme.surfaceElevated : theme.surfaceInput
+                                        border.width: 1
+                                        border.color: appWindow.copiedFeedback ? theme.success : theme.border
+                                    }
                                 }
                             }
 
@@ -622,19 +773,51 @@ ApplicationWindow {
                             Layout.fillHeight: true
                             clip: true
 
-                            TextArea {
-                                readOnly: true
-                                selectByMouse: true
-                                wrapMode: TextEdit.NoWrap
-                                color: theme.textPrimary
-                                font.family: "Menlo"
-                                font.pixelSize: 11
-                                padding: 14
-                                background: Rectangle { color: theme.surfaceInput }
-                                text: {
-                                    if (appWindow.sourceTabIndex === 0) return showcase.currentVmlSource
-                                    if (appWindow.sourceTabIndex === 1) return showcase.qtVssSource
-                                    return showcase.tokensVssSource
+                            RowLayout {
+                                spacing: 0
+
+                                Rectangle {
+                                    Layout.fillHeight: true
+                                    Layout.preferredWidth: 42
+                                    color: theme.sidebarBg
+
+                                    Text {
+                                        anchors.top: parent.top
+                                        anchors.right: parent.right
+                                        anchors.topMargin: 12
+                                        anchors.rightMargin: 8
+                                        text: showcase.lineNumbersText(appWindow.activeSourceText)
+                                        color: theme.textMuted
+                                        font.family: "Menlo"
+                                        font.pixelSize: 11
+                                        horizontalAlignment: Text.AlignRight
+                                    }
+
+                                    Rectangle {
+                                        anchors.top: parent.top
+                                        anchors.bottom: parent.bottom
+                                        anchors.right: parent.right
+                                        width: 1
+                                        color: theme.border
+                                    }
+                                }
+
+                                TextArea {
+                                    Layout.fillWidth: true
+                                    Layout.fillHeight: true
+                                    readOnly: true
+                                    selectByMouse: true
+                                    wrapMode: TextEdit.NoWrap
+                                    textFormat: TextEdit.RichText
+                                    color: theme.textPrimary
+                                    font.family: "Menlo"
+                                    font.pixelSize: 11
+                                    topPadding: 12
+                                    bottomPadding: 12
+                                    leftPadding: 12
+                                    rightPadding: 12
+                                    background: Rectangle { color: theme.surfaceInput }
+                                    text: showcase.highlightSourceHtml(appWindow.activeSourceText, appWindow.activeSourceKind)
                                 }
                             }
                         }

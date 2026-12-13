@@ -5,6 +5,7 @@
 
 #include <QLocale>
 #include <QSysInfo>
+#include <QTimeZone>
 
 #include <cmath>
 
@@ -234,6 +235,22 @@ std::optional<ClientProfile> ClientProfile::parseAcceptHeader(QStringView header
             profile.locale = val;
         } else if (key == QLatin1StringView("os")) {
             profile.osVersion = val;
+        } else if (key == QLatin1StringView("input")) {
+            profile.input = val;
+        } else if (key == QLatin1StringView("orientation")) {
+            profile.orientation = val;
+        } else if (key == QLatin1StringView("contrast")) {
+            profile.contrast = val;
+        } else if (key == QLatin1StringView("dir")) {
+            profile.dir = val;
+        } else if (key == QLatin1StringView("tz")) {
+            profile.tz = val;
+        } else if (key == QLatin1StringView("calendar")) {
+            profile.calendar = val;
+        } else if (key == QLatin1StringView("measure")) {
+            profile.measure = val;
+        } else if (key == QLatin1StringView("hour-cycle")) {
+            profile.hourCycle = val;
         }
     }
 
@@ -311,10 +328,33 @@ ClientProfile ClientProfile::windowsDefault() {
 ClientProfile ClientProfile::detectCurrentHost() {
     ClientProfile p;
     p.dialect = QString(kDialectName);
-    p.locale = QLocale::system().bcp47Name();
+
+    const QLocale sysLocale = QLocale::system();
+    p.locale = sysLocale.bcp47Name();
     if (p.locale.isEmpty()) {
         p.locale = QStringLiteral("en-US");
     }
+    p.dir = (sysLocale.textDirection() == Qt::RightToLeft) ? QStringLiteral("rtl") : QStringLiteral("ltr");
+    const QByteArray tzId = QTimeZone::systemTimeZoneId();
+    p.tz = tzId.isEmpty() ? QStringLiteral("UTC") : QString::fromUtf8(tzId);
+    p.calendar = QStringLiteral("gregorian");
+    switch (sysLocale.measurementSystem()) {
+    case QLocale::ImperialUSSystem:
+        p.measure = QStringLiteral("us");
+        break;
+    case QLocale::ImperialUKSystem:
+        p.measure = QStringLiteral("uk");
+        break;
+    case QLocale::MetricSystem:
+    default:
+        p.measure = QStringLiteral("metric");
+        break;
+    }
+    const QString timeFmt = sysLocale.timeFormat(QLocale::ShortFormat);
+    p.hourCycle = timeFmt.contains(u'A', Qt::CaseInsensitive) ? QStringLiteral("h12") : QStringLiteral("h23");
+    p.orientation = (p.width >= p.height) ? QStringLiteral("landscape") : QStringLiteral("portrait");
+    p.input = QStringLiteral("mouse");
+    p.contrast = QStringLiteral("normal");
 
 #if defined(Q_OS_MACOS)
     p.target = TargetPlatform::MacOS;

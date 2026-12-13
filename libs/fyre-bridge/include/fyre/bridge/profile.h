@@ -54,6 +54,16 @@ struct ClientProfile {
     QString locale = QStringLiteral("en-US");
     QString osVersion = QStringLiteral("omarchy-4");
 
+    // Extended Accept parameters (Fyre parity)
+    QString input = QStringLiteral("mouse");
+    QString orientation = QStringLiteral("landscape");
+    QString contrast = QStringLiteral("normal");
+    QString dir = QStringLiteral("ltr");
+    QString tz = QStringLiteral("UTC");
+    QString calendar = QStringLiteral("gregorian");
+    QString measure = QStringLiteral("metric");
+    QString hourCycle = QStringLiteral("h23");
+
     [[nodiscard]] QString acceptHeader() const;
     [[nodiscard]] static std::optional<ClientProfile> parseAcceptHeader(QStringView header);
 

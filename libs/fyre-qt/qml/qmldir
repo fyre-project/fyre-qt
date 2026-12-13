@@ -1,4 +1,5 @@
 module Fyre.Qt
+singleton FyreNodeTemplates 1.0 FyreNodeTemplates.qml
 FyreView 1.0 FyreView.qml
 FyreNodeView 1.0 FyreNodeView.qml
 FyreChildSlot 1.0 FyreChildSlot.qml

@@ -4,34 +4,101 @@
 
 #include <QByteArray>
 #include <QHash>
+#include <QObject>
 #include <QString>
 #include <QStringList>
 #include <QVector>
 
+#include <functional>
+#include <memory>
+
+class QNetworkAccessManager;
+
 namespace fyre::qt {
 
-class FyreFontRegistry {
+struct RegisteredFontFace {
+    QString familyAlias;
+    QString actualFamily;
+    int weight = 400;
+    QString style = QStringLiteral("normal"); // "normal" | "italic" | "oblique"
+    QString sourceUrl;
+    int applicationFontId = -1;
+};
+
+class FyreFontRegistry : public QObject {
+    Q_OBJECT
+
 public:
-    FyreFontRegistry() = default;
-    ~FyreFontRegistry();
+    using RemoteFetcher = std::function<void(
+        const QString& url,
+        std::function<void(const QByteArray& bytes, const QString& error)> completion)>;
+
+    explicit FyreFontRegistry(QObject* parent = nullptr);
+    ~FyreFontRegistry() override;
 
     FyreFontRegistry(const FyreFontRegistry&) = delete;
     FyreFontRegistry& operator=(const FyreFontRegistry&) = delete;
 
-    bool registerFontBytes(const QString& familyAlias, const QByteArray& fontBytes);
-    bool registerFontFile(const QString& familyAlias, const QString& filePath);
-    bool registerFamilyAlias(const QString& familyAlias, const QString& targetSystemFamily);
-    bool registerFromDescriptor(const fyre::bridge::FontFaceDescriptor& descriptor);
+    void setDiskCacheDirectory(const QString& dirPath);
+    [[nodiscard]] QString diskCacheDirectory() const;
+    void setRemoteFetcher(RemoteFetcher fetcher);
+
+    bool registerFontBytes(
+        const QString& familyAlias,
+        const QByteArray& fontBytes,
+        int weight = 400,
+        const QString& style = QStringLiteral("normal"),
+        const QString& sourceUrl = {});
+    bool registerFontFile(
+        const QString& familyAlias,
+        const QString& filePath,
+        int weight = 400,
+        const QString& style = QStringLiteral("normal"));
+    bool registerFamilyAlias(
+        const QString& familyAlias,
+        const QString& targetSystemFamily,
+        int weight = 400,
+        const QString& style = QStringLiteral("normal"));
+
+    bool registerFromDescriptor(
+        const fyre::bridge::FontFaceDescriptor& descriptor,
+        fyre::bridge::NodeId sourceNodeId = fyre::bridge::kInvalidNodeId);
 
     [[nodiscard]] bool isLoaded(const QString& family) const;
-    [[nodiscard]] QString resolveFamily(const QString& requestedFamily) const;
+    [[nodiscard]] QString resolveFamily(
+        const QString& requestedFamily,
+        int requestedWeight = 400,
+        const QString& requestedStyle = QStringLiteral("normal")) const;
+    [[nodiscard]] std::optional<RegisteredFontFace> matchFontFace(
+        const QString& requestedFamily,
+        int requestedWeight = 400,
+        const QString& requestedStyle = QStringLiteral("normal")) const;
     [[nodiscard]] QStringList loadedFamilies() const;
-    [[nodiscard]] int loadedCount() const { return static_cast<int>(m_aliasToActualFamily.size()); }
+    [[nodiscard]] int loadedCount() const;
+    [[nodiscard]] QString cachedFilePathForUrl(const QString& url) const;
 
     void clearRemoteFonts();
 
+signals:
+    void fontLoaded(const QString& family, qulonglong sourceNodeId);
+    void fontLoadFailed(const QString& family, const QString& errorMessage, qulonglong sourceNodeId);
+
 private:
-    QHash<QString, QString> m_aliasToActualFamily;
+    static int parseWeightString(const QString& raw);
+    static QString normalizeStyleString(const QString& raw);
+    void fetchRemoteFont(
+        const QString& family,
+        const QString& url,
+        int weight,
+        const QString& style,
+        fyre::bridge::NodeId sourceNodeId);
+    void writeFontToDiskCache(const QString& url, const QByteArray& bytes) const;
+    QByteArray readFontFromDiskCache(const QString& url) const;
+
+    QString m_cacheDir;
+    RemoteFetcher m_customFetcher;
+    QNetworkAccessManager* m_nam = nullptr;
+    QHash<QString, QVector<RegisteredFontFace>> m_facesByAlias;
     QVector<int> m_applicationFontIds;
 };
 

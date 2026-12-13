@@ -1,5 +1,7 @@
 #pragma once
 
+#include "fyre/bridge/engine_host.h"
+#include "fyre/bridge/geometry.h"
 #include "fyre/bridge/profile.h"
 #include "fyre/bridge/types.h"
 #include "fyre/bridge/vml_parser.h"
@@ -34,22 +36,22 @@ struct MockRouteResponse {
     [[nodiscard]] static MockRouteResponse error(int statusCode, QString body = {});
 };
 
-class LocalVmlMockHost : public QObject {
+class LocalVmlMockHost : public FyreEngineHost {
     Q_OBJECT
 
 public:
     using RouteHandler = std::function<MockRouteResponse(const ClientProfile&)>;
-    using CommitListener = std::function<void(const RenderCommit&)>;
-    using NavigationListener = std::function<void(const NavigationEvent&)>;
-    using DialogListener = std::function<void(const DialogRequest&)>;
-    using DialogResponseHandler = std::function<void(const DialogResponse&)>;
-    using InputEventHandler = std::function<void(const InputEvent&)>;
-    using ConnectionStateListener = std::function<void(ConnectionState)>;
 
     explicit LocalVmlMockHost(
         ClientProfile initialProfile = ClientProfile::omarchyDefault(),
         QObject* parent = nullptr);
     ~LocalVmlMockHost() override;
+
+    // Lifecycle
+    bool start() override;
+    void shutdown() override;
+    [[nodiscard]] bool isStarted() const override;
+    [[nodiscard]] bool isShutdown() const override;
 
     // Route & stylesheet registration
     void registerRoute(const QString& path, RouteHandler handler);
@@ -78,49 +80,95 @@ public:
     [[nodiscard]] bool isRouteCached(const QString& path) const;
     void clearCache();
 
-    // Lifecycle templates & capabilities
-    [[nodiscard]] LifecycleTemplateStore& lifecycleTemplates();
-    [[nodiscard]] const LifecycleTemplateStore& lifecycleTemplates() const;
+    // Lifecycle templates, geometry & capabilities
+    [[nodiscard]] GeometrySnapshot& geometry() override { return m_geometry; }
+    [[nodiscard]] const GeometrySnapshot& geometry() const override { return m_geometry; }
 
-    [[nodiscard]] DialectCapabilities& capabilities();
-    [[nodiscard]] const DialectCapabilities& capabilities() const;
+    [[nodiscard]] LifecycleTemplateStore& lifecycleTemplates() override;
+    [[nodiscard]] const LifecycleTemplateStore& lifecycleTemplates() const override;
+
+    [[nodiscard]] DialectCapabilities& capabilities() override;
+    [[nodiscard]] const DialectCapabilities& capabilities() const override;
+    void syncDialectCapabilities() override;
 
     // Client profile & dynamic @media re-evaluation
-    [[nodiscard]] ClientProfile clientProfile() const;
-    void setClientProfile(const ClientProfile& profile);
-    QVector<RenderCommit> syncClientProfile(const ClientProfile& newProfile);
+    [[nodiscard]] ClientProfile clientProfile() const override;
+    void setClientProfile(const ClientProfile& profile) override;
+    QVector<RenderCommit> syncClientProfile(const ClientProfile& newProfile) override;
+
+    void setViewport(TabId tabId, const ViewportMetrics& metrics) override;
+    void setCssEnv(TabId tabId, const CssEnv& env) override;
+    void setPreferences(const UserPreferences& prefs) override;
+    void setVisibility(TabId tabId, bool visible) override;
+    void setNetworkReachability(const ReachabilityState& state) override;
+    void notifyLayoutUpdated(TabId tabId) override;
+    void notifyMemoryPressure(MemoryPressureLevel level) override;
+    void flushStorage() override;
+
+    // Dialect manifest, capabilities, native functions & DevTools
+    bool registerDialectManifest(const DialectManifest& manifest) override;
+    [[nodiscard]] std::optional<DialectManifest> queryDialectManifest() const override;
+    [[nodiscard]] QString dialectManifestToJson(const DialectManifest& manifest) const override;
+
+    void registerCapabilityId(const QString& capabilityId) override;
+    void unregisterCapabilityId(const QString& capabilityId) override;
+    [[nodiscard]] QStringList registeredCapabilityIds() const override;
+    void setCapabilityHook(CapabilityInvokeHandler handler) override;
+    std::optional<QString> invokeCapability(
+        const QString& capabilityId,
+        const QString& method,
+        const QString& payloadJson) override;
+
+    void setNativeFunctionHook(NativeFunctionHandler handler) override;
+    std::optional<QString> invokeNativeFunction(
+        TabId tabId,
+        NodeId nodeId,
+        const QString& functionName,
+        const QString& argumentJson) override;
+
+    std::optional<DevToolsInfo> startDevTools(const DevToolsOptions& options) override;
+    void stopDevTools() override;
+    [[nodiscard]] std::optional<DevToolsInfo> queryDevToolsInfo() const override;
 
     // Tabs & navigation history
-    TabId createTab(const QString& initialPath = {});
-    void closeTab(TabId tabId);
-    [[nodiscard]] bool hasTab(TabId tabId) const;
+    TabId createTab(const QString& initialPath = {}) override;
+    void closeTab(TabId tabId) override;
+    [[nodiscard]] bool hasTab(TabId tabId) const override;
+    [[nodiscard]] QVector<TabId> openTabIds() const override;
 
-    bool navigate(TabId tabId, const QString& path);
-    bool goBack(TabId tabId);
-    bool goForward(TabId tabId);
-    bool reload(TabId tabId);
-    bool popToRoot(TabId tabId);
+    bool navigate(TabId tabId, const QString& path) override;
+    bool navigateWithHint(TabId tabId, const QString& path, PresentationHint hint);
+    bool goBack(TabId tabId) override;
+    bool goForward(TabId tabId) override;
+    bool goHistory(TabId tabId, qint64 delta) override;
+    bool reload(TabId tabId) override;
+    bool popToRoot(TabId tabId) override;
+    bool requestResync(TabId tabId) override;
 
-    [[nodiscard]] bool canGoBack(TabId tabId) const;
-    [[nodiscard]] bool canGoForward(TabId tabId) const;
-    [[nodiscard]] QString currentPath(TabId tabId) const;
-    [[nodiscard]] QStringList historyEntries(TabId tabId) const;
-    [[nodiscard]] int historyIndex(TabId tabId) const;
+    [[nodiscard]] bool canGoBack(TabId tabId) const override;
+    [[nodiscard]] bool canGoForward(TabId tabId) const override;
+    [[nodiscard]] QString currentPath(TabId tabId) const override;
+    [[nodiscard]] QStringList historyEntries(TabId tabId) const override;
+    [[nodiscard]] int historyIndex(TabId tabId) const override;
 
     // Live DOM snapshot, atomic ops, and interactive pseudo-states
-    [[nodiscard]] std::optional<SubtreeNode> nodeSnapshot(TabId tabId) const;
-    [[nodiscard]] std::optional<RenderCommit> lastCommit(TabId tabId) const;
-    [[nodiscard]] std::optional<LifecycleTemplate> lastLifecycleTemplate(TabId tabId) const;
+    [[nodiscard]] std::optional<SubtreeNode> nodeSnapshot(TabId tabId) const override;
+    [[nodiscard]] std::optional<RenderCommit> lastCommit(TabId tabId) const override;
+    [[nodiscard]] std::optional<LifecycleTemplate> lastLifecycleTemplate(TabId tabId) const override;
 
-    std::optional<RenderCommit> emitOps(TabId tabId, const QVector<RenderOp>& ops);
+    std::optional<RenderCommit> emitOps(TabId tabId, const QVector<RenderOp>& ops) override;
+    std::optional<RenderCommit> emitOpsWithSequence(
+        TabId tabId,
+        const QVector<RenderOp>& ops,
+        quint64 explicitSequence);
 
-    std::optional<RenderCommit> setFocusedNode(TabId tabId, std::optional<NodeId> nodeId);
-    std::optional<RenderCommit> setHoveredNode(TabId tabId, NodeId nodeId, bool hovered);
-    std::optional<RenderCommit> setActiveNode(TabId tabId, NodeId nodeId, bool active);
+    std::optional<RenderCommit> setFocusedNode(TabId tabId, std::optional<NodeId> nodeId) override;
+    std::optional<RenderCommit> setHoveredNode(TabId tabId, NodeId nodeId, bool hovered) override;
+    std::optional<RenderCommit> setActiveNode(TabId tabId, NodeId nodeId, bool active) override;
 
     // Input event & dialog bridge
-    void setInputHandler(InputEventHandler handler);
-    void dispatchInputEvent(const InputEvent& event);
+    void setInputHandler(InputEventHandler handler) override;
+    void dispatchInputEvent(const InputEvent& event) override;
 
     quint64 requestDialog(
         TabId tabId,
@@ -131,33 +179,33 @@ public:
         const QString& confirmLabel = {},
         const QString& cancelLabel = {},
         DialogResponseHandler perRequestCallback = {});
-    bool respondDialog(const DialogResponse& response);
-    [[nodiscard]] QVector<DialogRequest> pendingDialogs(TabId tabId = kInvalidTabId) const;
+    bool respondDialog(const DialogResponse& response) override;
+    [[nodiscard]] QVector<DialogRequest> pendingDialogs(TabId tabId = kInvalidTabId) const override;
+
+    // Telemetry / test introspection
+    [[nodiscard]] int resyncRequestCount() const;
+    [[nodiscard]] int flushStorageCount() const;
+    [[nodiscard]] QVector<MemoryPressureLevel> recordedMemoryPressure() const;
+    [[nodiscard]] QVector<ReachabilityState> recordedReachability() const;
 
     // Connection state & listeners
-    [[nodiscard]] ConnectionState connectionState() const;
+    [[nodiscard]] ConnectionState connectionState() const override;
+    void simulateConnectionState(TabId tabId, ConnectionState state, const QString& reason = {});
 
-    quint64 addCommitListener(CommitListener listener);
-    void removeCommitListener(quint64 token);
+    quint64 addCommitListener(CommitListener listener) override;
+    void removeCommitListener(quint64 token) override;
 
-    quint64 addNavigationListener(NavigationListener listener);
-    void removeNavigationListener(quint64 token);
+    quint64 addNavigationListener(NavigationListener listener) override;
+    void removeNavigationListener(quint64 token) override;
 
-    quint64 addDialogListener(DialogListener listener);
-    void removeDialogListener(quint64 token);
+    quint64 addDialogListener(DialogListener listener) override;
+    void removeDialogListener(quint64 token) override;
 
-    quint64 addDialogResponseListener(DialogResponseHandler listener);
-    void removeDialogResponseListener(quint64 token);
+    quint64 addDialogResponseListener(DialogResponseHandler listener) override;
+    void removeDialogResponseListener(quint64 token) override;
 
-    quint64 addConnectionStateListener(ConnectionStateListener listener);
-    void removeConnectionStateListener(quint64 token);
-
-signals:
-    void commitReady(const fyre::bridge::RenderCommit& commit);
-    void navigationEvent(const fyre::bridge::NavigationEvent& event);
-    void dialogRequested(const fyre::bridge::DialogRequest& request);
-    void dialogResponded(const fyre::bridge::DialogResponse& response);
-    void connectionStateChanged(fyre::bridge::ConnectionState state);
+    quint64 addConnectionStateListener(ConnectionStateListener listener) override;
+    void removeConnectionStateListener(quint64 token) override;
 
 private:
     struct CachedEntry {
@@ -207,10 +255,16 @@ private:
         TabState& tab,
         const CapturedEvents& captured,
         bool forceEmit = false);
+    std::optional<RenderCommit> emitOpsImpl(
+        TabId tabId,
+        const QVector<RenderOp>& ops,
+        std::optional<quint64> explicitSequence);
 
     void pushProfileToCraneLocked(const ClientProfile& profile, bool includeViewports);
     void pushCapabilitiesToCraneLocked();
     void onCraneEvent(uint32_t kind, TabId tabId, const uint8_t* ptr, size_t len);
+    QString onCapabilityInvoke(const QString& capId, const QString& method, const QString& payloadJson);
+    QString onNativeFunctionInvoke(TabId tabId, NodeId nodeId, const QString& fnName, const QString& argJson);
 
     friend struct CraneEventTrampoline;
 
@@ -223,10 +277,13 @@ private:
 
     mutable QRecursiveMutex m_mutex;
     crane_mock_host* m_craneHost = nullptr;
+    bool m_started = false;
+    bool m_shutdown = false;
     CapturedEvents* m_capture = nullptr;
     ClientProfile m_profile;
     DialectCapabilities m_capabilities;
     LifecycleTemplateStore m_lifecycleTemplates;
+    GeometrySnapshot m_geometry;
     ConnectionState m_connectionState = ConnectionState::Connected;
 
     QHash<QString, RouteHandler> m_routes;
@@ -239,6 +296,213 @@ private:
     QHash<quint64, PendingDialog> m_pendingDialogs;
 
     InputEventHandler m_inputHandler;
+    CapabilityInvokeHandler m_capabilityHook;
+    NativeFunctionHandler m_nativeFunctionHook;
+
+    int m_resyncRequestCount = 0;
+    int m_flushStorageCount = 0;
+    QVector<MemoryPressureLevel> m_recordedMemoryPressure;
+    QVector<ReachabilityState> m_recordedReachability;
+
+    quint64 m_nextListenerToken = 1;
+    QHash<quint64, CommitListener> m_commitListeners;
+    QHash<quint64, NavigationListener> m_navigationListeners;
+    QHash<quint64, DialogListener> m_dialogListeners;
+    QHash<quint64, DialogResponseHandler> m_dialogResponseListeners;
+    QHash<quint64, ConnectionStateListener> m_connectionStateListeners;
+};
+
+class ProgrammaticMockHost : public FyreEngineHost {
+    Q_OBJECT
+
+public:
+    explicit ProgrammaticMockHost(
+        ClientProfile initialProfile = ClientProfile::omarchyDefault(),
+        QObject* parent = nullptr);
+    ~ProgrammaticMockHost() override;
+
+    // Lifecycle
+    bool start() override;
+    void shutdown() override;
+    [[nodiscard]] bool isStarted() const override;
+    [[nodiscard]] bool isShutdown() const override;
+
+    // Programmatic direct emission API (backed by CRANE_HOST_MODE_PROGRAMMATIC)
+    std::optional<RenderCommit> loadVml(
+        TabId tabId,
+        const QString& url,
+        const QString& vml,
+        PresentationHint hint = PresentationHint::None);
+    NodeId allocateNodeIds(TabId tabId, quint64 count);
+    void emitCommit(const RenderCommit& commit);
+    std::optional<RenderCommit> emitOpsWithSequence(
+        TabId tabId,
+        const QVector<RenderOp>& ops,
+        std::optional<quint64> explicitSequence = std::nullopt);
+    void emitNavigation(const NavigationEvent& event);
+    void emitNavigationFailure(
+        TabId tabId,
+        const QString& url,
+        const QString& message,
+        std::optional<int> statusCode = std::nullopt,
+        bool isOffline = false);
+    quint64 emitDialog(
+        TabId tabId,
+        DialogKind kind,
+        const QString& title,
+        const QString& message,
+        const QString& defaultText = {},
+        const QString& confirmLabel = {},
+        const QString& cancelLabel = {});
+    void emitConsole(quint8 level, const QString& message);
+    void emitFontFace(const FontFaceDescriptor& fontFace);
+    void simulateConnectionState(TabId tabId, ConnectionState state, const QString& reason = {});
+
+    // Recorded test assertions
+    [[nodiscard]] QVector<InputEvent> recordedInputs() const;
+    [[nodiscard]] QVector<DialogResponse> recordedDialogResponses() const;
+    [[nodiscard]] QVector<MemoryPressureLevel> recordedMemoryPressure() const;
+    [[nodiscard]] QVector<ReachabilityState> recordedReachability() const;
+    [[nodiscard]] int resyncRequestCount() const;
+    [[nodiscard]] int flushStorageCount() const;
+
+    // FyreEngineHost interface
+    TabId createTab(const QString& initialPath = {}) override;
+    void closeTab(TabId tabId) override;
+    [[nodiscard]] bool hasTab(TabId tabId) const override;
+    [[nodiscard]] QVector<TabId> openTabIds() const override;
+
+    bool navigate(TabId tabId, const QString& path) override;
+    bool goBack(TabId tabId) override;
+    bool goForward(TabId tabId) override;
+    bool goHistory(TabId tabId, qint64 delta) override;
+    bool reload(TabId tabId) override;
+    bool popToRoot(TabId tabId) override;
+    bool requestResync(TabId tabId) override;
+
+    [[nodiscard]] bool canGoBack(TabId tabId) const override;
+    [[nodiscard]] bool canGoForward(TabId tabId) const override;
+    [[nodiscard]] QString currentPath(TabId tabId) const override;
+    [[nodiscard]] QStringList historyEntries(TabId tabId) const override;
+    [[nodiscard]] int historyIndex(TabId tabId) const override;
+
+    [[nodiscard]] std::optional<SubtreeNode> nodeSnapshot(TabId tabId) const override;
+    [[nodiscard]] std::optional<RenderCommit> lastCommit(TabId tabId) const override;
+    [[nodiscard]] std::optional<LifecycleTemplate> lastLifecycleTemplate(TabId tabId) const override;
+    std::optional<RenderCommit> emitOps(TabId tabId, const QVector<RenderOp>& ops) override;
+
+    std::optional<RenderCommit> setFocusedNode(TabId tabId, std::optional<NodeId> nodeId) override;
+    std::optional<RenderCommit> setHoveredNode(TabId tabId, NodeId nodeId, bool hovered) override;
+    std::optional<RenderCommit> setActiveNode(TabId tabId, NodeId nodeId, bool active) override;
+
+    void setInputHandler(InputEventHandler handler) override;
+    void dispatchInputEvent(const InputEvent& event) override;
+    bool respondDialog(const DialogResponse& response) override;
+    [[nodiscard]] QVector<DialogRequest> pendingDialogs(TabId tabId = kInvalidTabId) const override;
+
+    [[nodiscard]] ClientProfile clientProfile() const override;
+    void setClientProfile(const ClientProfile& profile) override;
+    QVector<RenderCommit> syncClientProfile(const ClientProfile& newProfile) override;
+
+    void setViewport(TabId tabId, const ViewportMetrics& metrics) override;
+    void setCssEnv(TabId tabId, const CssEnv& env) override;
+    void setPreferences(const UserPreferences& prefs) override;
+    void setVisibility(TabId tabId, bool visible) override;
+    void setNetworkReachability(const ReachabilityState& state) override;
+    void notifyLayoutUpdated(TabId tabId) override;
+    void notifyMemoryPressure(MemoryPressureLevel level) override;
+    void flushStorage() override;
+
+    bool registerDialectManifest(const DialectManifest& manifest) override;
+    [[nodiscard]] std::optional<DialectManifest> queryDialectManifest() const override;
+    [[nodiscard]] QString dialectManifestToJson(const DialectManifest& manifest) const override;
+
+    void registerCapabilityId(const QString& capabilityId) override;
+    void unregisterCapabilityId(const QString& capabilityId) override;
+    [[nodiscard]] QStringList registeredCapabilityIds() const override;
+    void setCapabilityHook(CapabilityInvokeHandler handler) override;
+    std::optional<QString> invokeCapability(
+        const QString& capabilityId,
+        const QString& method,
+        const QString& payloadJson) override;
+
+    void setNativeFunctionHook(NativeFunctionHandler handler) override;
+    std::optional<QString> invokeNativeFunction(
+        TabId tabId,
+        NodeId nodeId,
+        const QString& functionName,
+        const QString& argumentJson) override;
+
+    std::optional<DevToolsInfo> startDevTools(const DevToolsOptions& options) override;
+    void stopDevTools() override;
+    [[nodiscard]] std::optional<DevToolsInfo> queryDevToolsInfo() const override;
+
+    [[nodiscard]] ConnectionState connectionState() const override;
+    [[nodiscard]] GeometrySnapshot& geometry() override { return m_geometry; }
+    [[nodiscard]] const GeometrySnapshot& geometry() const override { return m_geometry; }
+    [[nodiscard]] LifecycleTemplateStore& lifecycleTemplates() override { return m_lifecycleTemplates; }
+    [[nodiscard]] const LifecycleTemplateStore& lifecycleTemplates() const override { return m_lifecycleTemplates; }
+    [[nodiscard]] DialectCapabilities& capabilities() override { return m_capabilities; }
+    [[nodiscard]] const DialectCapabilities& capabilities() const override { return m_capabilities; }
+    void syncDialectCapabilities() override;
+
+    quint64 addCommitListener(CommitListener listener) override;
+    void removeCommitListener(quint64 token) override;
+    quint64 addNavigationListener(NavigationListener listener) override;
+    void removeNavigationListener(quint64 token) override;
+    quint64 addDialogListener(DialogListener listener) override;
+    void removeDialogListener(quint64 token) override;
+    quint64 addDialogResponseListener(DialogResponseHandler listener) override;
+    void removeDialogResponseListener(quint64 token) override;
+    quint64 addConnectionStateListener(ConnectionStateListener listener) override;
+    void removeConnectionStateListener(quint64 token) override;
+
+private:
+    struct TabState {
+        TabId id = kInvalidTabId;
+        QStringList history;
+        int historyIndex = -1;
+        quint64 revision = 0;
+        std::optional<SubtreeNode> root;
+        std::optional<RenderCommit> lastCommit;
+        std::optional<LifecycleTemplate> lastLifecycleTemplate;
+    };
+
+    void onCraneEvent(uint32_t kind, TabId tabId, const uint8_t* ptr, size_t len);
+    QString onCapabilityInvoke(const QString& capId, const QString& method, const QString& payloadJson);
+    QString onNativeFunctionInvoke(TabId tabId, NodeId nodeId, const QString& fnName, const QString& argJson);
+
+    friend struct ProgrammaticCraneTrampoline;
+
+    void notifyCommit(const RenderCommit& commit);
+    void notifyNavigation(const NavigationEvent& event);
+    void notifyDialogRequest(const DialogRequest& request);
+    void notifyDialogResponse(const DialogResponse& response);
+    void notifyConnectionState(ConnectionState state);
+
+    mutable QRecursiveMutex m_mutex;
+    crane_mock_host* m_craneHost = nullptr;
+    bool m_started = false;
+    bool m_shutdown = false;
+    ClientProfile m_profile;
+    DialectCapabilities m_capabilities;
+    LifecycleTemplateStore m_lifecycleTemplates;
+    GeometrySnapshot m_geometry;
+    ConnectionState m_connectionState = ConnectionState::Connected;
+
+    QHash<TabId, TabState> m_tabs;
+    quint64 m_nextDialogId = 1;
+    QHash<quint64, DialogRequest> m_pendingDialogs;
+    QVector<InputEvent> m_recordedInputs;
+    QVector<DialogResponse> m_recordedDialogResponses;
+    QVector<MemoryPressureLevel> m_recordedMemoryPressure;
+    QVector<ReachabilityState> m_recordedReachability;
+    int m_resyncRequestCount = 0;
+    int m_flushStorageCount = 0;
+
+    InputEventHandler m_inputHandler;
+    CapabilityInvokeHandler m_capabilityHook;
+    NativeFunctionHandler m_nativeFunctionHook;
 
     quint64 m_nextListenerToken = 1;
     QHash<quint64, CommitListener> m_commitListeners;

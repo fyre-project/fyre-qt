@@ -47,16 +47,20 @@ add_library(fyre_bridge STATIC
     include/fyre/bridge/bridge.h
     include/fyre/bridge/types.h
     include/fyre/bridge/profile.h
+    include/fyre/bridge/geometry.h
     include/fyre/bridge/vml_parser.h
     include/fyre/bridge/vss.h
+    include/fyre/bridge/engine_host.h
     include/fyre/bridge/mock_host.h
     src/crane_wire_codec.h
     src/crane_wire_codec.cpp
     src/types.cpp
     src/profile.cpp
+    src/geometry.cpp
     src/vml_parser.cpp
     src/vss.cpp
     src/mock_host.cpp
+    src/programmatic_host.cpp
 )
 
 add_library(fyre::bridge ALIAS fyre_bridge)

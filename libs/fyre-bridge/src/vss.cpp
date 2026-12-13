@@ -198,6 +198,9 @@ private:
             }
             return m_caps.hasProperty(prop) || m_caps.hasModifier(prop);
         }
+        if (trimmed.contains(u'(') && trimmed.endsWith(u')')) {
+            return m_caps.probeSignature(trimmed);
+        }
         return m_caps.hasModifier(trimmed)
             || m_caps.hasProperty(trimmed)
             || m_caps.hasFeature(trimmed);
@@ -250,10 +253,17 @@ private:
                 return true;
             }
             if (funcName == QLatin1StringView("modifier")) {
-                return m_caps.hasModifier(arg);
+                return arg.contains(u'(') ? m_caps.probeSignature(arg) : m_caps.hasModifier(arg);
             }
             if (funcName == QLatin1StringView("feature")) {
                 return m_caps.hasFeature(arg);
+            }
+            if (funcName == QLatin1StringView("element")) {
+                return m_caps.hasElement(arg);
+            }
+            const QString fullCall = m_input.mid(identStart, close + 1 - identStart).toString();
+            if (m_caps.hasSignatureProbe()) {
+                return m_caps.probeSignature(fullCall);
             }
             return m_caps.hasModifier(funcName) || m_caps.hasProperty(funcName);
         }
@@ -626,7 +636,23 @@ bool craneSupportsProbeTrampoline(void* ctx, crane_bytes_t modifierStatement) {
         return false;
     }
     const auto* caps = static_cast<const DialectCapabilities*>(ctx);
-    return caps->evaluateSupports(fromCraneBytes(modifierStatement));
+    const QString stmt = fromCraneBytes(modifierStatement);
+    if (caps->hasSignatureProbe()) {
+        if (caps->probeSignature(stmt)) {
+            return true;
+        }
+        // Only fall back to evaluateSupports for boolean/selector/feature queries (not bare modifier calls).
+        const QString trimmed = stmt.trimmed();
+        if (trimmed.startsWith(QLatin1StringView("feature("), Qt::CaseInsensitive)
+            || trimmed.startsWith(QLatin1StringView("selector("), Qt::CaseInsensitive)
+            || trimmed.startsWith(QLatin1StringView("element("), Qt::CaseInsensitive)
+            || trimmed.startsWith(QLatin1StringView("modifier("), Qt::CaseInsensitive)
+            || trimmed.contains(u':')) {
+            return caps->evaluateSupports(trimmed);
+        }
+        return false;
+    }
+    return caps->evaluateSupports(stmt);
 }
 
 } // namespace detail
@@ -744,12 +770,52 @@ DialectCapabilities DialectCapabilities::qtDefault() {
         caps.registerPseudoClass(p);
     }
 
+    const QStringList elements = {
+        QStringLiteral("ColumnLayout"), QStringLiteral("VStack"), QStringLiteral("RowLayout"),
+        QStringLiteral("HStack"), QStringLiteral("GridLayout"), QStringLiteral("Flow"),
+        QStringLiteral("ScrollView"), QStringLiteral("Spacer"), QStringLiteral("Divider"),
+        QStringLiteral("Rectangle"), QStringLiteral("RoundedRectangle"), QStringLiteral("Circle"),
+        QStringLiteral("Capsule"), QStringLiteral("Ellipse"), QStringLiteral("ZStack"),
+        QStringLiteral("Card"), QStringLiteral("ElevatedCard"), QStringLiteral("OutlinedCard"),
+        QStringLiteral("Surface"), QStringLiteral("Frame"), QStringLiteral("Box"),
+        QStringLiteral("Group"), QStringLiteral("GroupBox"), QStringLiteral("Text"),
+        QStringLiteral("Label"), QStringLiteral("Markdown"), QStringLiteral("Badge"),
+        QStringLiteral("Tag"), QStringLiteral("Code"), QStringLiteral("Button"),
+        QStringLiteral("TonalButton"), QStringLiteral("OutlinedButton"), QStringLiteral("TextButton"),
+        QStringLiteral("IconButton"), QStringLiteral("TextField"), QStringLiteral("PasswordField"),
+        QStringLiteral("TextArea"), QStringLiteral("Switch"), QStringLiteral("CheckBox"),
+        QStringLiteral("RadioButton"), QStringLiteral("Slider"), QStringLiteral("SpinBox"),
+        QStringLiteral("Stepper"), QStringLiteral("Picker"), QStringLiteral("ComboBox"),
+        QStringLiteral("DatePicker"), QStringLiteral("ColorPicker"), QStringLiteral("Menu"),
+        QStringLiteral("Gauge"), QStringLiteral("TabBar"), QStringLiteral("TabButton"),
+        QStringLiteral("TabView"), QStringLiteral("ProgressBar"), QStringLiteral("BusyIndicator"),
+        QStringLiteral("Image"), QStringLiteral("AsyncImage"), QStringLiteral("Icon"),
+        QStringLiteral("FontFace"), QStringLiteral("AnimatedBox"), QStringLiteral("PhaseAnimator"),
+        QStringLiteral("KeyframeAnimator"), QStringLiteral("AnimatedCounter"),
+        QStringLiteral("AnimatedVisibility"), QStringLiteral("NavigationStack"),
+        QStringLiteral("NavigationSplitView"), QStringLiteral("NavigationLink"),
+        QStringLiteral("List"), QStringLiteral("Section"), QStringLiteral("Table"),
+        QStringLiteral("Form"), QStringLiteral("LabeledContent"), QStringLiteral("DisclosureGroup"),
+        QStringLiteral("LazyVStack"), QStringLiteral("LazyHStack"), QStringLiteral("LazyVGrid"),
+        QStringLiteral("LazyHGrid"), QStringLiteral("HSplitView"), QStringLiteral("VSplitView"),
+        QStringLiteral("ContentUnavailableView"), QStringLiteral("Link"),
+        QStringLiteral("Modal"), QStringLiteral("Sheet"), QStringLiteral("Dialog"),
+    };
+    for (const QString& el : elements) {
+        caps.registerElement(el);
+    }
+
     caps.clearCache();
     return caps;
 }
 
 void DialectCapabilities::registerModifier(const QString& name) {
-    m_modifiers.insert(name.trimmed().toLower());
+    const QString trimmed = name.trimmed();
+    if (trimmed.isEmpty()) {
+        return;
+    }
+    m_rawModifiers.insert(trimmed);
+    m_modifiers.insert(trimmed.toLower());
     clearCache();
 }
 
@@ -768,6 +834,14 @@ void DialectCapabilities::registerPseudoClass(const QString& name) {
     clearCache();
 }
 
+void DialectCapabilities::registerElement(const QString& name) {
+    const QString trimmed = name.trimmed();
+    if (!trimmed.isEmpty()) {
+        m_elements.insert(trimmed);
+        clearCache();
+    }
+}
+
 bool DialectCapabilities::hasModifier(QStringView name) const {
     return m_modifiers.contains(name.trimmed().toString().toLower());
 }
@@ -782,6 +856,34 @@ bool DialectCapabilities::hasFeature(QStringView name) const {
 
 bool DialectCapabilities::hasPseudoClass(QStringView name) const {
     return m_pseudoClasses.contains(name.trimmed().toString().toLower());
+}
+
+bool DialectCapabilities::hasElement(QStringView name) const {
+    return m_elements.contains(name.trimmed().toString());
+}
+
+QStringList DialectCapabilities::supportedElements() const {
+    QStringList out = m_elements.values();
+    out.sort(Qt::CaseSensitive);
+    return out;
+}
+
+QStringList DialectCapabilities::supportedModifiers() const {
+    QStringList out = m_rawModifiers.values();
+    out.sort(Qt::CaseSensitive);
+    return out;
+}
+
+void DialectCapabilities::setSignatureProbe(SignatureProbe probe) {
+    m_signatureProbe = std::move(probe);
+    clearCache();
+}
+
+bool DialectCapabilities::probeSignature(QStringView modifierStatement) const {
+    if (m_signatureProbe) {
+        return m_signatureProbe(modifierStatement);
+    }
+    return evaluateSupports(modifierStatement);
 }
 
 bool DialectCapabilities::evaluateSupports(QStringView query) const {

@@ -346,6 +346,61 @@ struct WireConsoleMessage {
     QString message;
 };
 
+struct WireCssEnv {
+    double safeAreaTop = 0.0;
+    double safeAreaBottom = 0.0;
+    double safeAreaLeading = 0.0;
+    double safeAreaTrailing = 0.0;
+    double keyboardInsetBottom = 0.0;
+    double preferredTextScale = 1.0;
+};
+
+struct WireReachabilityState {
+    bool isConnected = true;
+    bool isExpensive = false;
+    bool isConstrained = false;
+    QString interfaceKind = QStringLiteral("other");
+};
+
+struct WireElementDefinitionSpec {
+    QString tagName;
+    QStringList observedAttributes;
+    bool formAssociated = false;
+    uint8_t controlStateSchema = 0;
+    QString defaultAriaRole;
+    QStringList templateSlots;
+    bool contextSpecificModifiers = false;
+    QStringList jsProperties;
+    QStringList jsMethods;
+    QStringList dispatchedEvents;
+};
+
+struct WireDialectManifest {
+    QString dialect;
+    QString contentType;
+    QString vssMediaType;
+    QVector<WireElementDefinitionSpec> elements;
+    QStringList modifiers;
+    QStringList nativeFunctions;
+    QStringList capabilityIds;
+};
+
+struct WireDevToolsOptions {
+    bool enabled = true;
+    QString host;
+    uint16_t port = 0;
+    bool enableMcp = false;
+    uint16_t mcpPort = 0;
+};
+
+struct WireDevToolsInfo {
+    bool active = false;
+    QString inspectorUrl;
+    QString frontendUrl;
+    QString mcpUrl;
+    uint16_t port = 0;
+};
+
 class WireEncoder {
 public:
     void writeU8(uint8_t v);
@@ -380,6 +435,12 @@ public:
     void writeDialectCapabilities(const WireDialectCapabilities& caps);
     void writeUserPreferences(const WireUserPreferences& prefs);
     void writeVssResolveRequest(const WireVssResolveRequest& req);
+    void writeCssEnv(const WireCssEnv& env);
+    void writeReachabilityState(const WireReachabilityState& state);
+    void writeElementDefinitionSpec(const WireElementDefinitionSpec& spec);
+    void writeDialectManifest(const WireDialectManifest& manifest);
+    void writeDevToolsOptions(const WireDevToolsOptions& opts);
+    void writeDevToolsInfo(const WireDevToolsInfo& info);
 
     [[nodiscard]] const std::vector<uint8_t>& bytes() const noexcept { return m_buf; }
     [[nodiscard]] crane_bytes_t view() const noexcept { return asCraneBytes(m_buf); }
@@ -425,6 +486,10 @@ public:
     [[nodiscard]] bool readVssResolveResult(WireVssResolveResult& out);
     [[nodiscard]] bool readTabHistory(WireTabHistory& out);
     [[nodiscard]] bool readConsoleMessage(WireConsoleMessage& out);
+    [[nodiscard]] bool readElementDefinitionSpec(WireElementDefinitionSpec& out);
+    [[nodiscard]] bool readDialectManifest(WireDialectManifest& out);
+    [[nodiscard]] bool readDevToolsOptions(WireDevToolsOptions& out);
+    [[nodiscard]] bool readDevToolsInfo(WireDevToolsInfo& out);
 
 private:
     const uint8_t* m_ptr = nullptr;
@@ -435,10 +500,21 @@ private:
 // Conversion & normalization helpers shared across bridge translation units.
 [[nodiscard]] WireClientProfile toWireClientProfile(const ClientProfile& profile);
 [[nodiscard]] WireUserPreferences toWireUserPreferences(const ClientProfile& profile);
+[[nodiscard]] WireUserPreferences toWireUserPreferences(const UserPreferences& prefs);
 [[nodiscard]] WireDialectCapabilities toWireDialectCapabilities(const DialectCapabilities& caps);
 [[nodiscard]] WireSubtreeNode toWireSubtreeNode(const SubtreeNode& node, const VssEvalState* evalState = nullptr);
 [[nodiscard]] SubtreeNode fromWireSubtreeNode(const WireSubtreeNode& node, bool preserveSpaceInherited = false);
 [[nodiscard]] FontFaceDescriptor fromWireFontFace(const WireFontFacePayload& payload);
+[[nodiscard]] WireControlState toWireControlState(const ControlState& state);
+[[nodiscard]] ControlState fromWireControlState(const WireControlState& state);
+[[nodiscard]] WireInputEvent toWireInputEvent(const InputEvent& event);
+[[nodiscard]] InputEvent fromWireInputEvent(TabId tabId, const WireInputEvent& ev);
+[[nodiscard]] WireDialectManifest toWireDialectManifest(const DialectManifest& manifest);
+[[nodiscard]] DialectManifest fromWireDialectManifest(const WireDialectManifest& wire);
+[[nodiscard]] WireDevToolsOptions toWireDevToolsOptions(const DevToolsOptions& opts);
+[[nodiscard]] DevToolsInfo fromWireDevToolsInfo(const WireDevToolsInfo& wire);
+[[nodiscard]] WireCssEnv toWireCssEnv(const CssEnv& env);
+[[nodiscard]] WireReachabilityState toWireReachabilityState(const ReachabilityState& state);
 [[nodiscard]] Diagnostic mapCraneVssDiagnostic(const WireDiagnostic& diag);
 [[nodiscard]] QString normalizeUntypedVssAttrCalls(QStringView css);
 [[nodiscard]] QString normalizeVmlInlineStyleAttrCalls(QStringView vml);

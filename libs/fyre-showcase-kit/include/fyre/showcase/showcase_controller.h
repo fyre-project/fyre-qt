@@ -31,6 +31,8 @@ class ShowcaseController : public QObject {
     Q_PROPERTY(QString currentVmlSource READ currentVmlSource NOTIFY sourceChanged)
     Q_PROPERTY(QString qtVssSource READ qtVssSource CONSTANT)
     Q_PROPERTY(QString tokensVssSource READ tokensVssSource CONSTANT)
+    Q_PROPERTY(QString currentManifestJson READ currentManifestJson NOTIFY sourceChanged)
+    Q_PROPERTY(bool reducedMotion READ reducedMotion NOTIFY lifecycleStateChanged)
     Q_PROPERTY(double lastCommitMs READ lastCommitMs NOTIFY telemetryChanged)
     Q_PROPERTY(int totalCommits READ totalCommits NOTIFY telemetryChanged)
     Q_PROPERTY(bool simulatedOffline READ simulatedOffline NOTIFY lifecycleStateChanged)
@@ -59,6 +61,8 @@ public:
     [[nodiscard]] QString currentVmlSource() const { return m_currentVmlSource; }
     [[nodiscard]] QString qtVssSource() const;
     [[nodiscard]] QString tokensVssSource() const;
+    [[nodiscard]] QString currentManifestJson() const;
+    [[nodiscard]] bool reducedMotion() const;
 
     [[nodiscard]] double lastCommitMs() const { return m_lastCommitMs; }
     [[nodiscard]] int totalCommits() const { return m_totalCommits; }
@@ -73,6 +77,11 @@ public:
     Q_INVOKABLE void setTheme(const QString& themeId);
     Q_INVOKABLE void setTargetPlatform(const QString& target);
     Q_INVOKABLE void setSimulatedOffline(bool offline);
+    Q_INVOKABLE void simulateLifecycleState(const QString& state);
+    Q_INVOKABLE void setReducedMotion(bool reduced);
+    Q_INVOKABLE QString highlightSourceHtml(const QString& source, const QString& kind) const;
+    Q_INVOKABLE QString lineNumbersText(const QString& source) const;
+    Q_INVOKABLE bool copySourceToClipboard(const QString& text) const;
     Q_INVOKABLE void runBenchmarkBurst();
 
     // Direct test helpers

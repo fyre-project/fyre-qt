@@ -41,11 +41,21 @@ public:
     void registerProperty(const QString& name);
     void registerFeature(const QString& name);
     void registerPseudoClass(const QString& name);
+    void registerElement(const QString& name);
 
     [[nodiscard]] bool hasModifier(QStringView name) const;
     [[nodiscard]] bool hasProperty(QStringView name) const;
     [[nodiscard]] bool hasFeature(QStringView name) const;
     [[nodiscard]] bool hasPseudoClass(QStringView name) const;
+    [[nodiscard]] bool hasElement(QStringView name) const;
+
+    [[nodiscard]] QStringList supportedElements() const;
+    [[nodiscard]] QStringList supportedModifiers() const;
+
+    using SignatureProbe = std::function<bool(QStringView)>;
+    void setSignatureProbe(SignatureProbe probe);
+    [[nodiscard]] bool hasSignatureProbe() const { return static_cast<bool>(m_signatureProbe); }
+    [[nodiscard]] bool probeSignature(QStringView modifierStatement) const;
 
     [[nodiscard]] bool evaluateSupports(QStringView query) const;
 
@@ -59,9 +69,12 @@ private:
 
     QString m_dialect;
     QSet<QString> m_modifiers;
+    QSet<QString> m_rawModifiers;
     QSet<QString> m_properties;
     QSet<QString> m_features;
     QSet<QString> m_pseudoClasses;
+    QSet<QString> m_elements;
+    SignatureProbe m_signatureProbe;
 
     mutable QHash<QString, bool> m_supportsCache;
     mutable quint64 m_cacheHits = 0;

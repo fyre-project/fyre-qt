@@ -99,6 +99,13 @@ const QVector<ShowcaseRoute>& allShowcaseRoutes() {
             QStringLiteral("compass"),
         },
         {
+            QStringLiteral("/graphics"),
+            QStringLiteral("Graphics & Controls"),
+            QStringLiteral("Vector shapes, trim/stroke, ZStack, Gauge, AsyncImage & SwiftUI-parity controls"),
+            QStringLiteral("MOTION & MEDIA"),
+            QStringLiteral("shapes"),
+        },
+        {
             QStringLiteral("/lifecycle"),
             QStringLiteral("Lifecycle & Offline"),
             QStringLiteral("VML <head> 4-tier lifecycle templates, PWA cache & HTTP 503 retry"),

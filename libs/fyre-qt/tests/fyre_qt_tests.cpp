@@ -1,12 +1,19 @@
 #include "fyre/qt/fyre_qt.h"
 
+#include <QBuffer>
 #include <QDir>
 #include <QFile>
 #include <QFontDatabase>
+#include <QFontMetricsF>
+#include <QImage>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QQmlComponent>
 #include <QQmlEngine>
 #include <QQuickItem>
 #include <QQuickStyle>
+#include <QSignalSpy>
+#include <QTemporaryDir>
 #include <QTest>
 
 using namespace fyre::bridge;
@@ -17,6 +24,15 @@ class FyreQtTests : public QObject {
 
 private slots:
     void initTestCase() {
+        if (QGuiApplication::platformName() == QLatin1StringView("offscreen")) {
+            QFont::insertSubstitution(QStringLiteral("Sans Serif"), QStringLiteral("Helvetica"));
+            QFont::insertSubstitution(QStringLiteral("Monospace"), QStringLiteral("Menlo"));
+            QGuiApplication::setFont(QFont(QStringLiteral("Helvetica"), 13));
+            // Pre-warm QOffscreenIntegration's one-time font alias table before strict QML warning capture.
+            QtMessageHandler prev = qInstallMessageHandler([](QtMsgType, const QMessageLogContext&, const QString&) {});
+            (void)QFontMetricsF(QFontDatabase::systemFont(QFontDatabase::FixedFont)).height();
+            qInstallMessageHandler(prev);
+        }
         QQuickStyle::setStyle(QStringLiteral("Basic"));
         initFyreQtResources();
     }
@@ -192,10 +208,10 @@ private slots:
         bool sawCasing = false;
         bool sawUnknown = false;
         for (const auto& d : store.diagnostics()) {
-            if (d.code == QLatin1StringView("QT_TAG_CASING_TYPO")) {
+            if (d.code == QLatin1StringView("FYRE-TAG-002")) {
                 sawCasing = true;
             }
-            if (d.code == QLatin1StringView("QT_UNKNOWN_TAG")) {
+            if (d.code == QLatin1StringView("FYRE-TAG-001")) {
                 sawUnknown = true;
             }
         }
@@ -279,7 +295,7 @@ private slots:
 
     void testEngineSessionAndLiveThemeMedia() {
         FyreEngine engine;
-        engine.host()->registerStylesheet(
+        engine.localMockHost()->registerStylesheet(
             QStringLiteral("/styles/test.vss"),
             QStringLiteral("text/qt+vss"),
             QStringLiteral(
@@ -287,7 +303,7 @@ private slots:
                 "@media (theme: catppuccin) { .accent-box { background(\"#cba6f7\"); } }\n"
                 "@media (color-scheme: light) { .accent-box { background(\"#3b6cf5\"); } }\n"));
 
-        engine.host()->registerStaticRoute(
+        engine.localMockHost()->registerStaticRoute(
             QStringLiteral("/theme-test"),
             QStringLiteral(
                 "<!doctype qt+vml>"
@@ -313,6 +329,12 @@ private slots:
     }
 
     void testQmlComponentsLoadZeroWarnings() {
+        if (QGuiApplication::platformName() == QLatin1StringView("offscreen")) {
+            QtMessageHandler warmPrev = qInstallMessageHandler([](QtMsgType, const QMessageLogContext&, const QString&) {});
+            (void)QFontMetricsF(QFontDatabase::systemFont(QFontDatabase::FixedFont)).height();
+            qInstallMessageHandler(warmPrev);
+        }
+
         static QStringList capturedWarnings;
         capturedWarnings.clear();
 
@@ -323,7 +345,7 @@ private slots:
         });
 
         FyreEngine engine;
-        engine.host()->registerStaticRoute(
+        engine.localMockHost()->registerStaticRoute(
             QStringLiteral("/qml-smoke"),
             QStringLiteral(
                 "<!doctype qt+vml>"
@@ -383,6 +405,780 @@ private slots:
 
         QVERIFY2(capturedWarnings.isEmpty(),
                  qPrintable(QStringLiteral("Unexpected QML warnings:\n") + capturedWarnings.join(u'\n')));
+    }
+
+    void testFyreDiagnosticsDedupeRing1024AndStandardCodes() {
+        FyreDiagnostics::shared().clear();
+        QCOMPARE(FyreDiagnostics::shared().dedupeRingSize(), 0);
+
+        QVERIFY(FyreDiagnostics::shared().emitDiagnostic(
+            DiagnosticSeverity::Warning, DiagnosticCodes::kUnknownTag, QStringLiteral("dup-msg"), 1));
+        QVERIFY(!FyreDiagnostics::shared().emitDiagnostic(
+            DiagnosticSeverity::Warning, DiagnosticCodes::kUnknownTag, QStringLiteral("dup-msg"), 1));
+        QCOMPARE(FyreDiagnostics::shared().totalSuppressedCount(), 1ULL);
+
+        // Fill > 1024 unique diagnostics to verify ring cap and oldest eviction
+        for (int i = 0; i < 1050; ++i) {
+            QVERIFY(FyreDiagnostics::shared().emitDiagnostic(
+                DiagnosticSeverity::Info, DiagnosticCodes::kAttributeSanitized,
+                QStringLiteral("unique-diag-%1").arg(i)));
+        }
+        QCOMPARE(FyreDiagnostics::shared().dedupeRingSize(), FyreDiagnostics::kDedupeRingCapacity);
+        // Original entry was evicted and can now be emitted again
+        QVERIFY(FyreDiagnostics::shared().emitDiagnostic(
+            DiagnosticSeverity::Warning, DiagnosticCodes::kUnknownTag, QStringLiteral("dup-msg"), 1));
+        FyreDiagnostics::shared().clear();
+    }
+
+    void testDynamicElementRegistryCustomViewFaultIsolationAndNativeFunctions() {
+        FyreElementRegistry registry;
+        QVERIFY(registry.isKnownTag(u"Button"));
+        QVERIFY(registry.isKnownTag(u"NavigationSplitView"));
+        QVERIFY(registry.isKnownTag(u"Dialog"));
+        QVERIFY(registry.isKnownTag(u"RoundedRectangle"));
+
+        // Invalid tag name emits FYRE-TAG-003
+        FyreDiagnostics::shared().clear();
+        QVERIFY(!registry.registerView(QStringLiteral("123BadTag"), QUrl(QStringLiteral("qrc:/fake.qml"))));
+        QVERIFY(FyreDiagnostics::shared().totalEmittedCount() >= 1);
+
+        // Register valid custom QML view & broken QML view
+        QTemporaryDir tmpDir;
+        QVERIFY(tmpDir.isValid());
+        const QString goodPath = tmpDir.filePath(QStringLiteral("CustomBadgeView.qml"));
+        {
+            QFile f(goodPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("import QtQuick\nRectangle { implicitWidth: 90; implicitHeight: 32; color: '#7aa2f7' }\n");
+        }
+        QVERIFY(registry.registerView(QStringLiteral("CustomSparkBadge"), QUrl::fromLocalFile(goodPath)));
+        QVERIFY(registry.registerView(
+            QStringLiteral("BrokenCustomWidget"),
+            QUrl::fromLocalFile(tmpDir.filePath(QStringLiteral("DoesNotExist.qml")))));
+
+        // Register native function
+        QVERIFY(registry.registerFunction(QStringLiteral("qt.doubleVal"), [](TabId, NodeId, const QString& argJson) {
+            const QJsonDocument d = QJsonDocument::fromJson(argJson.toUtf8());
+            const int v = d.object().value(QStringLiteral("n")).toInt(0);
+            return QStringLiteral("{\"result\":%1}").arg(v * 2);
+        }));
+
+        FyreEngine engine(nullptr, &registry);
+        const auto manifest = engine.host()->queryDialectManifest();
+        QVERIFY(manifest.has_value());
+        QVERIFY(manifest->nativeFunctions.contains(QStringLiteral("qt.doubleVal")));
+
+        const auto tab = engine.openTab();
+        const auto fnOut = engine.host()->invokeNativeFunction(
+            static_cast<TabId>(tab->tabId()), 1, QStringLiteral("qt.doubleVal"), QStringLiteral("{\"n\":21}"));
+        QVERIFY(fnOut.has_value());
+        QCOMPARE(*fnOut, QStringLiteral("{\"result\":42}"));
+
+        // Render both custom view and broken custom view -> broken view emits FYRE-VIEW-001 without crashing!
+        engine.localMockHost()->registerStaticRoute(
+            QStringLiteral("/custom-views"),
+            QStringLiteral(
+                "<!doctype qt+vml><vml><body><ColumnLayout>"
+                "<CustomSparkBadge id=\"good\"/>"
+                "<BrokenCustomWidget id=\"bad\"><Text>Fallback child</Text></BrokenCustomWidget>"
+                "</ColumnLayout></body></vml>"));
+        tab->navigate(QStringLiteral("/custom-views"));
+
+        QQmlEngine qmlEngine;
+        FyreEngine::registerQmlImageProvider(&qmlEngine);
+        QQmlComponent viewComp(&qmlEngine, QUrl(QStringLiteral("qrc:/qt/qml/Fyre/Qt/FyreView.qml")));
+        QVERIFY(viewComp.isReady());
+
+        // Suppress expected Loader.Error warning from intentional missing QML file
+        QtMessageHandler prev = qInstallMessageHandler([](QtMsgType, const QMessageLogContext&, const QString&) {});
+        std::unique_ptr<QObject> inst(viewComp.createWithInitialProperties({
+            {QStringLiteral("session"), QVariant::fromValue(tab)},
+            {QStringLiteral("theme"), engine.theme()},
+            {QStringLiteral("width"), 640},
+            {QStringLiteral("height"), 480},
+        }));
+        QCoreApplication::processEvents();
+        qInstallMessageHandler(prev);
+        QVERIFY(inst != nullptr);
+
+        bool sawViewFault = false;
+        for (const auto& d : tab->store().diagnostics()) {
+            if (d.code == QLatin1StringView("FYRE-VIEW-001")) {
+                sawViewFault = true;
+            }
+        }
+        QVERIFY(sawViewFault);
+    }
+
+    void testStyleParserCustomModifierLruCacheCapsSanitizationContextAndAttr() {
+        FyreQtStyleParser::clearCache();
+        const quint64 genBefore = FyreQtStyleParser::cacheGeneration();
+
+        // Custom modifier registration bumps cache generation
+        FyreQtStyleParser::registerCustomModifier(
+            QStringLiteral("glassTint"),
+            [](const ParsedModifierCall& call, FyreQtStyle& out, QString&) {
+                QString v = call.positional.isEmpty() ? QStringLiteral("default") : call.positional.first();
+                if (v.size() >= 2 && v.front() == u'"' && v.back() == u'"') {
+                    v = v.mid(1, v.size() - 2);
+                }
+                out.customProperties.insert(QStringLiteral("glassTint"), v);
+                return true;
+            });
+        QVERIFY(FyreQtStyleParser::cacheGeneration() > genBefore);
+        QVERIFY(FyreQtStyleParser::hasModifier(u"glassTint"));
+
+        // Standalone attr() + custom modifier + LRU hit
+        QMap<QString, QString> attrs{{QStringLiteral("data-pad"), QStringLiteral("18")}};
+        QVector<Diagnostic> diags;
+        const FyreQtStyle s1 = FyreQtStyleParser::resolveStyle(
+            {QStringLiteral("padding(attr(data-pad))"), QStringLiteral("glassTint(\"frost\")")},
+            1, &diags, ElementModifierCategory::Generic, &attrs);
+        QVERIFY(diags.isEmpty());
+        QCOMPARE(s1.padTop, 18.0);
+        QCOMPARE(s1.customProperties.value(QStringLiteral("glassTint")).toString(), QStringLiteral("frost"));
+
+        const quint64 hitsBefore = FyreQtStyleParser::cacheHits();
+        (void)FyreQtStyleParser::resolveStyle(
+            {QStringLiteral("padding(attr(data-pad))"), QStringLiteral("glassTint(\"frost\")")},
+            1, &diags, ElementModifierCategory::Generic, &attrs);
+        QCOMPARE(FyreQtStyleParser::cacheHits(), hitsBefore + 1);
+
+        // 512-entry LRU bound check
+        for (int i = 0; i < 550; ++i) {
+            (void)FyreQtStyleParser::resolveStyle({QStringLiteral("padding(%1)").arg(i % 40 + i)});
+        }
+        QVERIFY(FyreQtStyleParser::cacheSize() <= FyreQtStyleParser::kMaxCacheEntries);
+
+        // > 32 KB style string cap -> FYRE-MOD-004
+        QVector<Diagnostic> capDiags;
+        const QString huge = QStringLiteral("padding(8);").repeated(3500);
+        (void)FyreQtStyleParser::resolveStyleString(huge, 2, &capDiags);
+        QVERIFY(!capDiags.isEmpty());
+        QCOMPARE(capDiags.first().code, QStringLiteral("FYRE-MOD-004"));
+
+        // > 128 modifiers cap -> FYRE-MOD-004
+        QVector<Diagnostic> countDiags;
+        QStringList manyMods;
+        for (int i = 0; i < 140; ++i) {
+            manyMods.append(QStringLiteral("padding(4)"));
+        }
+        (void)FyreQtStyleParser::resolveStyle(manyMods, 3, &countDiags);
+        bool sawModCap = false;
+        for (const auto& d : countDiags) {
+            if (d.code == QLatin1StringView("FYRE-MOD-004")) sawModCap = true;
+        }
+        QVERIFY(sawModCap);
+
+        // NaN / negative sanitization -> FYRE-ATTR-001
+        QVector<Diagnostic> sanDiags;
+        const FyreQtStyle sanStyle = FyreQtStyleParser::resolveStyle(
+            {QStringLiteral("padding(-10)"), QStringLiteral("opacity(NaN)"), QStringLiteral("width(Inf)")},
+            4, &sanDiags);
+        QVERIFY(!sanStyle.hasPadding());
+        QVERIFY(sanStyle.opacity < 0.0);
+        bool sawSan = false;
+        for (const auto& d : sanDiags) {
+            if (d.code == QLatin1StringView("FYRE-ATTR-001")) sawSan = true;
+        }
+        QVERIFY(sawSan);
+
+        // VSS §11 context ordering: view modifier before Shape/Text/Image modifier -> FYRE-MOD-003
+        QVector<Diagnostic> ctxDiags;
+        (void)FyreQtStyleParser::resolveStyle(
+            {QStringLiteral("padding(8)"), QStringLiteral("fill(\"#7aa2f7\")")},
+            5, &ctxDiags, ElementModifierCategory::Shape);
+        bool sawCtx = false;
+        for (const auto& d : ctxDiags) {
+            if (d.code == QLatin1StringView("FYRE-MOD-003")) sawCtx = true;
+        }
+        QVERIFY(sawCtx);
+
+        // Signature probe
+        QVERIFY(FyreQtStyleParser::probeModifierSignature(u"padding(12)"));
+        QVERIFY(!FyreQtStyleParser::probeModifierSignature(u"padding(-9)"));
+        QVERIFY(!FyreQtStyleParser::probeModifierSignature(u"unknownFooMod()"));
+
+        QVERIFY(FyreQtStyleParser::unregisterCustomModifier(QStringLiteral("glassTint")));
+    }
+
+    void testBindingsCustomEventJsonValidationAndFrozenSnapshotSuppression() {
+        FyreEngine engine;
+        QVector<InputEvent> events;
+        engine.host()->setInputHandler([&](const InputEvent& ev) { events.append(ev); });
+
+        engine.localMockHost()->registerStaticRoute(
+            QStringLiteral("/bind-test"),
+            QStringLiteral(
+                "<!doctype qt+vml><vml><body><ColumnLayout>"
+                "<Button id=\"b1\" style=\"sheet(isPresented: $openSheet); onTapGesture(count: 2, action: 'doubleTap');\">Open</Button>"
+                "</ColumnLayout></body></vml>"));
+
+        FyreTabSession* tab = engine.openTab(QStringLiteral("/bind-test"));
+        const FyreNode* btn = tab->store().findByElementId(u"b1");
+        QVERIFY(btn != nullptr);
+        QVERIFY(btn->resolvedStyle.bindings.contains(QStringLiteral("sheet")));
+        QCOMPARE(btn->resolvedStyle.eventHandlers.value(QStringLiteral("onTapGesture")).toString(),
+                 QStringLiteral("doubleTap"));
+
+        // $binding updateBinding dispatches AttributeMutation
+        tab->updateBinding(btn->id, QStringLiteral("openSheet"), false, QStringLiteral("sheet:dismiss"));
+        QCOMPARE(events.size(), 1);
+        QCOMPARE(events.last().kind, InputEvent::Kind::AttributeMutation);
+        QCOMPARE(events.last().attributeName, QStringLiteral("openSheet"));
+        QCOMPARE(events.last().attributeValue, std::optional<QString>(QStringLiteral("false")));
+
+        // Valid JSON custom event succeeds
+        QVERIFY(tab->dispatchCustomEventJson(btn->id, QStringLiteral("ping"), QStringLiteral("{\"ok\":true}")));
+        QCOMPARE(events.size(), 2);
+
+        // Malformed JSON rejected with FYRE-EVT-001
+        QVERIFY(!tab->dispatchCustomEventJson(btn->id, QStringLiteral("bad"), QStringLiteral("{broken json")));
+        QCOMPARE(events.size(), 2);
+        bool sawEvt001 = false;
+        for (const auto& d : tab->store().diagnostics()) {
+            if (d.code == QLatin1StringView("FYRE-EVT-001")) sawEvt001 = true;
+        }
+        QVERIFY(sawEvt001);
+
+        // Frozen snapshot marks isFrozenSnapshot = true & QML suppresses events
+        const QVariantMap frozen = tab->store().createFrozenSnapshot();
+        QVERIFY(frozen.value(QStringLiteral("isFrozenSnapshot")).toBool());
+
+        QQmlEngine qmlEngine;
+        FyreEngine::registerQmlImageProvider(&qmlEngine);
+        QQmlComponent nodeComp(&qmlEngine, QUrl(QStringLiteral("qrc:/qt/qml/Fyre/Qt/FyreNodeView.qml")));
+        QVERIFY(nodeComp.isReady());
+        std::unique_ptr<QObject> frozenItem(nodeComp.createWithInitialProperties({
+            {QStringLiteral("session"), QVariant::fromValue(tab)},
+            {QStringLiteral("theme"), engine.theme()},
+            {QStringLiteral("nodeId"), QVariant::fromValue(static_cast<qulonglong>(btn->id))},
+            {QStringLiteral("staticNodeData"), frozen},
+            {QStringLiteral("isFrozenSnapshot"), true},
+        }));
+        QVERIFY(frozenItem != nullptr);
+        QCOMPARE(frozenItem->property("canDispatchEvents").toBool(), false);
+    }
+
+    void testAllThirteenRenderOpsInStoreAndSession() {
+        ProgrammaticMockHost host(ClientProfile::omarchyDefault());
+        FyreEngine engine(&host);
+        FyreTabSession* tab = engine.openTab(QStringLiteral("/ops"));
+
+        SubtreeNode root;
+        root.id = 1;
+        root.kind = NodeKind::Element;
+        root.tag = QStringLiteral("ColumnLayout");
+
+        SubtreeNode tf;
+        tf.id = 2;
+        tf.kind = NodeKind::Element;
+        tf.tag = QStringLiteral("TextField");
+        tf.attributes.insert(QStringLiteral("aria-label"), QStringLiteral("Username Input"));
+        root.children.append(tf);
+
+        QSignalSpy focusSpy(tab, &FyreTabSession::focusChanged);
+        QSignalSpy scrollSpy(tab, &FyreTabSession::scrollCommandChanged);
+        QSignalSpy a11ySpy(tab, &FyreTabSession::accessibilityAnnouncement);
+
+        (void)host.emitOps(static_cast<TabId>(tab->tabId()), {
+            RenderOp::replaceRoot(root),
+            RenderOp::setControlState(2, ControlState::fromText(QStringLiteral("ada"))),
+            RenderOp::setFocus(2),
+            RenderOp::setInteractionStates(2, InteractionStateBits::kFocus | InteractionStateBits::kHover),
+            RenderOp::scrollTo(1, 0.0, 240.0, true),
+            RenderOp::scrollIntoView(2, ScrollAnchor::Center, false),
+            RenderOp::setResolvedStyles(2, QStringList{QStringLiteral("padding(10)")}),
+        });
+
+        QCOMPARE(tab->focusedNodeId(), 2ULL);
+        QVERIFY(focusSpy.count() >= 1);
+        QVERIFY(scrollSpy.count() >= 1);
+        QCOMPARE(tab->latestScrollCommand().value(QStringLiteral("kind")).toString(),
+                 QStringLiteral("scrollIntoView"));
+
+        const QVariantMap ser = tab->nodeVariant(2);
+        QCOMPARE(ser.value(QStringLiteral("isFocused")).toBool(), true);
+        QCOMPARE(ser.value(QStringLiteral("aria")).toMap().value(QStringLiteral("label")).toString(),
+                 QStringLiteral("Username Input"));
+        QCOMPARE(ser.value(QStringLiteral("aria")).toMap().value(QStringLiteral("role")).toString(),
+                 QStringLiteral("textbox"));
+        QCOMPARE(ser.value(QStringLiteral("style")).toMap().value(QStringLiteral("padTop")).toDouble(), 10.0);
+
+        // Geometry & a11y announcement hooks
+        tab->reportNodeGeometry(2, 10.0, 20.0, 200.0, 38.0, true, 1.0, QStringLiteral("ada"));
+        QCOMPARE(host.geometry().hitTest(50.0, 35.0), std::optional<NodeId>(2));
+        tab->notifyAccessibilityAnnouncement(2, QStringLiteral("Input focused"));
+        QCOMPARE(a11ySpy.count(), 1);
+    }
+
+    void testNavigationCoordinatorGoHistoryFrozenLruAndErrorBanner() {
+        FyreEngine engine;
+        for (int i = 0; i < 20; ++i) {
+            engine.localMockHost()->registerStaticRoute(
+                QStringLiteral("/p/%1").arg(i),
+                QStringLiteral("<!doctype qt+vml><vml><body><Text>Page %1</Text></body></vml>").arg(i));
+        }
+
+        FyreTabSession* tab = engine.openTab(QStringLiteral("/p/0"));
+        for (int i = 1; i < 20; ++i) {
+            tab->navigate(QStringLiteral("/p/%1").arg(i));
+        }
+        QVERIFY(tab->navigation()->frozenSnapshotCount()
+                <= static_cast<int>(FyreNavigationCoordinator::kMaxFrozenSnapshots));
+
+        // goHistory(delta)
+        QVERIFY(tab->goHistory(-3));
+        QCOMPARE(tab->currentUrl(), QStringLiteral("/p/16"));
+        QVERIFY(tab->goHistory(2));
+        QCOMPARE(tab->currentUrl(), QStringLiteral("/p/18"));
+
+        // Out of bounds triggers FYRE-NAV-002 banner
+        QVERIFY(!tab->goHistory(100));
+        QVERIFY(tab->navigation()->errorBanner().value(QStringLiteral("active")).toBool());
+        QCOMPARE(tab->navigation()->errorBanner().value(QStringLiteral("code")).toString(),
+                 QStringLiteral("FYRE-NAV-002"));
+        tab->navigation()->dismissErrorBanner();
+        QVERIFY(!tab->navigation()->errorBanner().value(QStringLiteral("active")).toBool());
+
+        // Unsafe scheme triggers FYRE-NAV-001 banner
+        tab->navigate(QStringLiteral("javascript:alert(1)"));
+        QVERIFY(tab->navigation()->errorBanner().value(QStringLiteral("active")).toBool());
+        QCOMPARE(tab->navigation()->errorBanner().value(QStringLiteral("code")).toString(),
+                 QStringLiteral("FYRE-NAV-001"));
+
+        // Presentation hints (sheet / fullScreenCover)
+        NavigationEvent sheetEv;
+        sheetEv.tabId = static_cast<TabId>(tab->tabId());
+        sheetEv.kind = NavigationEventKind::Committed;
+        sheetEv.path = QStringLiteral("/sheet-view");
+        sheetEv.title = QStringLiteral("Inspector Sheet");
+        sheetEv.presentationHint = PresentationHint::Sheet;
+        tab->navigation()->applyNavigationEvent(sheetEv, {}, tab->store().createFrozenSnapshot());
+        QVERIFY(tab->navigation()->activeSheet().value(QStringLiteral("active")).toBool());
+        tab->navigation()->dismissSheet();
+        QVERIFY(!tab->navigation()->activeSheet().value(QStringLiteral("active")).toBool());
+    }
+
+    void testFifoPendingDialogsQueue() {
+        FyreEngine engine;
+        FyreTabSession* tab = engine.openTab();
+        const auto tid = static_cast<TabId>(tab->tabId());
+
+        engine.localMockHost()->requestDialog(tid, DialogKind::Alert, QStringLiteral("First"), QStringLiteral("One"));
+        engine.localMockHost()->requestDialog(tid, DialogKind::Confirm, QStringLiteral("Second"), QStringLiteral("Two"));
+        engine.localMockHost()->requestDialog(tid, DialogKind::Prompt, QStringLiteral("Third"), QStringLiteral("Three"));
+
+        QCOMPARE(tab->pendingDialogCount(), 3);
+        QCOMPARE(tab->activeDialog().value(QStringLiteral("title")).toString(), QStringLiteral("First"));
+
+        tab->respondDialog(true);
+        QCOMPARE(tab->pendingDialogCount(), 2);
+        QCOMPARE(tab->activeDialog().value(QStringLiteral("title")).toString(), QStringLiteral("Second"));
+
+        tab->respondDialog(false);
+        QCOMPARE(tab->pendingDialogCount(), 1);
+        QCOMPARE(tab->activeDialog().value(QStringLiteral("title")).toString(), QStringLiteral("Third"));
+
+        tab->respondDialog(true, QStringLiteral("answer"));
+        QCOMPARE(tab->pendingDialogCount(), 0);
+        QVERIFY(!tab->activeDialog().value(QStringLiteral("active")).toBool());
+    }
+
+    void testMultiTabEngineWindowCoordinatorDeepLinkAndRestorableState() {
+        FyreEngine engine;
+        engine.localMockHost()->registerStaticRoute(
+            QStringLiteral("/tab-a"), QStringLiteral("<!doctype qt+vml><vml><body><Text>A</Text></body></vml>"));
+        engine.localMockHost()->registerStaticRoute(
+            QStringLiteral("/tab-b"), QStringLiteral("<!doctype qt+vml><vml><body><Text>B</Text></body></vml>"));
+
+        FyreTabSession* t1 = engine.openTab(QStringLiteral("/tab-a"));
+        FyreTabSession* t2 = engine.openTab(QStringLiteral("/tab-b"));
+        QCOMPARE(engine.tabCount(), 2);
+        QCOMPARE(engine.session(t1->tabId()), t1);
+        QCOMPARE(engine.activeSession(), t2);
+        QVERIFY(engine.setActiveTab(t1->tabId()));
+        QCOMPARE(engine.activeSession(), t1);
+
+        // Window coordinator rejects unsafe schemes, opens safe URLs
+        QCOMPARE(engine.windowCoordinator()->openWindow(QStringLiteral("javascript:alert(1)")), 0ULL);
+        QCOMPARE(engine.windowCoordinator()->openWindow(QStringLiteral("file:///etc/passwd")), 0ULL);
+        const quint64 winId = engine.windowCoordinator()->openWindow(QStringLiteral("/tab-b"), QStringLiteral("Secondary"));
+        QVERIFY(winId > 0);
+        QVERIFY(engine.windowCoordinator()->closeWindow(winId));
+
+        // Deep link router guards scheme & traversal (routes to active session t1)
+        QVERIFY(engine.setActiveTab(t1->tabId()));
+        engine.deepLinkRouter()->registerScheme(QStringLiteral("fyre"));
+        QVERIFY(!engine.deepLinkRouter()->handleDeepLink(QUrl(QStringLiteral("javascript:void(0)"))));
+        QVERIFY(!engine.deepLinkRouter()->handleDeepLink(QUrl(QStringLiteral("fyre://app/../../etc/passwd"))));
+        QVERIFY(engine.deepLinkRouter()->handleDeepLink(QUrl(QStringLiteral("fyre://tab-b"))));
+        QCOMPARE(t1->currentUrl(), QStringLiteral("/tab-b"));
+
+        // 64 KB Restorable Session State round-trip
+        const auto jsonOpt = engine.serializeSessionState();
+        QVERIFY(jsonOpt.has_value());
+        QVERIFY(jsonOpt->size() <= FyreRestorableSessionState::kMaxJsonBytes);
+
+        FyreEngine engine2;
+        engine2.localMockHost()->registerStaticRoute(
+            QStringLiteral("/tab-a"), QStringLiteral("<!doctype qt+vml><vml><body><Text>A</Text></body></vml>"));
+        engine2.localMockHost()->registerStaticRoute(
+            QStringLiteral("/tab-b"), QStringLiteral("<!doctype qt+vml><vml><body><Text>B</Text></body></vml>"));
+        QVERIFY(engine2.restoreSessionStateJson(*jsonOpt));
+        QCOMPARE(engine2.tabCount(), 2);
+
+        QVERIFY(engine.closeTab(t2->tabId()));
+        QCOMPARE(engine.tabCount(), 1);
+    }
+
+    void testMemoryPressureFlushStorageAndCommitSequenceGapResync() {
+        ProgrammaticMockHost host(ClientProfile::omarchyDefault());
+        FyreEngine engine(&host);
+        FyreTabSession* tab = engine.openTab(QStringLiteral("/gap"));
+        const auto tid = static_cast<TabId>(tab->tabId());
+
+        SubtreeNode root;
+        root.id = 1;
+        root.kind = NodeKind::Element;
+        root.tag = QStringLiteral("Text");
+        root.attributes.insert(QStringLiteral("text"), QStringLiteral("Initial"));
+
+        // Revision 1 (ReplaceRoot)
+        (void)host.emitOpsWithSequence(tid, {RenderOp::replaceRoot(root)}, 1);
+        QCOMPARE(tab->revision(), 1ULL);
+
+        // Gap: skip revision 2, send incremental revision 5 -> FYRE-BRIDGE-001 + requestResync()!
+        FyreDiagnostics::shared().clear();
+        (void)host.emitOpsWithSequence(
+            tid,
+            {RenderOp::setAttribute(1, QStringLiteral("text"), QStringLiteral("Skipped"))},
+            5);
+        QVERIFY(host.resyncRequestCount() >= 1);
+
+        bool sawGap = false;
+        for (const auto& d : FyreDiagnostics::shared().recentDiagnostics()) {
+            if (d.code == QLatin1StringView("FYRE-BRIDGE-001")) sawGap = true;
+        }
+        QVERIFY(sawGap);
+
+        // Memory pressure & flush storage
+        engine.handleMemoryPressure(MemoryPressureLevel::Critical);
+        QVERIFY(!host.recordedMemoryPressure().isEmpty());
+        QCOMPARE(host.recordedMemoryPressure().last(), MemoryPressureLevel::Critical);
+
+        engine.flushStorage();
+        QVERIFY(host.flushStorageCount() >= 1);
+    }
+
+    void testNetworkMonitorAutoReloadAndPreserveStoreUnderReplaceOverlay() {
+        FyreEngine engine;
+        engine.setAutoReloadOnReconnect(true);
+
+        int loadCount = 0;
+        engine.localMockHost()->registerRoute(QStringLiteral("/live"), [&](const ClientProfile&) {
+            ++loadCount;
+            return MockRouteResponse::ok(
+                QStringLiteral("<!doctype qt+vml><vml><body><Text id=\"live-txt\">Live Visit #%1</Text></body></vml>").arg(loadCount),
+                QStringLiteral("text/qt+vml"), true);
+        });
+        engine.localMockHost()->registerRoute(QStringLiteral("/fail-503"), [](const ClientProfile&) {
+            return MockRouteResponse::serviceUnavailable();
+        });
+
+        FyreTabSession* tab = engine.openTab(QStringLiteral("/live"));
+        QCOMPARE(loadCount, 1);
+        QVERIFY(tab->store().findByElementId(u"live-txt") != nullptr);
+
+        // Network goes offline then reconnects -> triggers autoReloadOnReconnect on /live!
+        ReachabilityState off;
+        off.isConnected = false;
+        off.interfaceKind = QStringLiteral("none");
+        engine.networkMonitor()->setSimulatedReachability(off);
+        QVERIFY(tab->isOffline());
+
+        ReachabilityState on;
+        on.isConnected = true;
+        on.interfaceKind = QStringLiteral("wifi");
+        engine.networkMonitor()->setSimulatedReachability(on);
+        QVERIFY(!tab->isOffline());
+        QVERIFY(loadCount >= 2);
+
+        // Simulated 503 Replace fallback preserves underlying FyreStore!
+        tab->navigate(QStringLiteral("/fail-503"));
+        QVERIFY(tab->store().findByElementId(u"live-txt") != nullptr);
+        QVERIFY(tab->lifecycleTemplateVariant().value(QStringLiteral("active")).toBool());
+        QCOMPARE(tab->lifecycleTemplateVariant().value(QStringLiteral("presentation")).toString(),
+                 QStringLiteral("replace"));
+    }
+
+    void testFontRegistryHttpFetchDiskCacheCssLevel4AndFontFaceEvents() {
+        QTemporaryDir cacheDir;
+        QVERIFY(cacheDir.isValid());
+
+        // Find a real local TTF so Qt's QFontDatabase::addApplicationFontFromData succeeds
+        QByteArray realFontBytes;
+        for (const QString& path : {
+                 QStringLiteral("/System/Library/Fonts/Supplemental/Courier New.ttf"),
+                 QStringLiteral("/System/Library/Fonts/Supplemental/Arial.ttf"),
+                 QStringLiteral("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+             }) {
+            QFile f(path);
+            if (f.exists() && f.open(QIODevice::ReadOnly)) {
+                realFontBytes = f.readAll();
+                if (!realFontBytes.isEmpty()) break;
+            }
+        }
+
+        FyreEngine engine;
+        engine.fontRegistry().setDiskCacheDirectory(cacheDir.path());
+
+        int fetchCalls = 0;
+        engine.fontRegistry().setRemoteFetcher([&](const QString& url, auto done) {
+            ++fetchCalls;
+            if (url.contains(QStringLiteral("bad.ttf"))) {
+                done({}, QStringLiteral("HTTP 404"));
+            } else {
+                done(realFontBytes, {});
+            }
+        });
+
+        QVector<InputEvent> customEvs;
+        engine.host()->setInputHandler([&](const InputEvent& ev) {
+            if (ev.kind == InputEvent::Kind::CustomEvent) customEvs.append(ev);
+        });
+
+        engine.localMockHost()->registerStaticRoute(
+            QStringLiteral("/fonts-ev"),
+            QStringLiteral(
+                "<!doctype qt+vml><vml><body>"
+                "<FontFace id=\"ff-ok\" family=\"RemoteSans\" src=\"https://cdn.example.com/ok.ttf\" weight=\"700\" style=\"italic\"/>"
+                "<FontFace id=\"ff-bad\" family=\"MissingSans\" src=\"https://cdn.example.com/bad.ttf\"/>"
+                "</body></vml>"));
+
+        FyreTabSession* tab = engine.openTab(QStringLiteral("/fonts-ev"));
+        const FyreNode* okNode = tab->store().findByElementId(u"ff-ok");
+        const FyreNode* badNode = tab->store().findByElementId(u"ff-bad");
+        QVERIFY(okNode != nullptr);
+        QVERIFY(badNode != nullptr);
+
+        tab->loadFontFaceNode(badNode->id, QStringLiteral("MissingSans"), QStringLiteral("https://cdn.example.com/bad.ttf"));
+        bool sawErrorEvent = false;
+        for (const auto& ev : customEvs) {
+            if (ev.eventName == QLatin1StringView("error")) sawErrorEvent = true;
+        }
+        QVERIFY(sawErrorEvent);
+
+        if (!realFontBytes.isEmpty()) {
+            tab->loadFontFaceNode(
+                okNode->id, QStringLiteral("RemoteSans"), QStringLiteral("https://cdn.example.com/ok.ttf"),
+                QStringLiteral("700"), QStringLiteral("italic"));
+            QVERIFY(engine.fontRegistry().isLoaded(QStringLiteral("RemoteSans")));
+            // Disk cache file written
+            QVERIFY(QFile::exists(engine.fontRegistry().cachedFilePathForUrl(QStringLiteral("https://cdn.example.com/ok.ttf"))));
+
+            // CSS Fonts Level 4 weight/style matching
+            const auto matched = engine.fontRegistry().matchFontFace(QStringLiteral("RemoteSans"), 700, QStringLiteral("italic"));
+            QVERIFY(matched.has_value());
+            QCOMPARE(matched->weight, 700);
+            QCOMPARE(matched->style, QStringLiteral("italic"));
+
+            // Second registry pointing to same disk cache hits disk without invoking remote fetcher!
+            FyreFontRegistry second;
+            second.setDiskCacheDirectory(cacheDir.path());
+            int secondFetches = 0;
+            second.setRemoteFetcher([&](const QString&, auto done) {
+                ++secondFetches;
+                done({}, QStringLiteral("should not hit network"));
+            });
+            FontFaceDescriptor desc;
+            desc.family = QStringLiteral("RemoteSans");
+            desc.src = QStringLiteral("https://cdn.example.com/ok.ttf");
+            QVERIFY(second.registerFromDescriptor(desc));
+            QCOMPARE(secondFetches, 0);
+        }
+    }
+
+    void testImageLoaderBoundedLruAndAsyncImagePhaseSlots() {
+        FyreImageLoader loader(2, 1024 * 1024);
+        QByteArray pngBytes;
+        {
+            QImage img(16, 16, QImage::Format_ARGB32);
+            img.fill(Qt::cyan);
+            QBuffer buf(&pngBytes);
+            buf.open(QIODevice::WriteOnly);
+            QVERIFY(img.save(&buf, "PNG"));
+        }
+
+        loader.setRemoteFetcher([&](const QString& url, auto done) {
+            if (url.contains(QStringLiteral("fail"))) {
+                done({}, QStringLiteral("404"));
+            } else {
+                done(pngBytes, {});
+            }
+        });
+
+        loader.requestLoad(QStringLiteral("https://img.example.com/1.png"));
+        loader.requestLoad(QStringLiteral("https://img.example.com/2.png"));
+        QCOMPARE(loader.phaseForUrl(QStringLiteral("https://img.example.com/1.png")), QStringLiteral("success"));
+        QCOMPARE(loader.entryCount(), static_cast<std::size_t>(2));
+
+        // 3rd image evicts LRU (capacity 2)
+        loader.requestLoad(QStringLiteral("https://img.example.com/3.png"));
+        QCOMPARE(loader.entryCount(), static_cast<std::size_t>(2));
+
+        // Failure phase
+        loader.requestLoad(QStringLiteral("https://img.example.com/fail.png"));
+        QCOMPARE(loader.phaseForUrl(QStringLiteral("https://img.example.com/fail.png")), QStringLiteral("failure"));
+
+        // AsyncImageProvider serves cached image
+        FyreAsyncImageProvider provider(&loader);
+        QSize sz;
+        const QImage served = provider.requestImage(
+            QString::fromUtf8(QUrl::toPercentEncoding(QStringLiteral("https://img.example.com/3.png"))),
+            &sz, QSize());
+        QVERIFY(!served.isNull());
+        QCOMPARE(sz, QSize(16, 16));
+    }
+
+    void testCoreCapabilitiesClipboardFilePickerShare() {
+        FyreEngine engine;
+        QString storedClipboard;
+        engine.registerCapability(std::make_shared<QtClipboardCapability>(
+            [&]() { return storedClipboard; },
+            [&](const QString& t) { storedClipboard = t; }));
+        engine.registerCapability(std::make_shared<QtFilePickerCapability>(
+            [](const QJsonObject&) { return QStringList{QStringLiteral("/tmp/demo.vml")}; },
+            [](const QJsonObject&) { return QStringLiteral("/tmp/saved.vml"); }));
+        QString sharedUrl;
+        engine.registerCapability(std::make_shared<QtShareCapability>(
+            [&](const QString&, const QString&, const QString& url) {
+                sharedUrl = url;
+                return true;
+            }));
+
+        // Invoke through crane-mock v0.2.0 capability hook!
+        const auto wRes = engine.host()->invokeCapability(
+            QStringLiteral("fyre.clipboard"), QStringLiteral("writeText"),
+            QStringLiteral("{\"text\":\"hello-fyre\"}"));
+        QVERIFY(wRes.has_value() && wRes->contains(QStringLiteral("\"ok\":true")));
+        QCOMPARE(storedClipboard, QStringLiteral("hello-fyre"));
+
+        const auto rRes = engine.host()->invokeCapability(
+            QStringLiteral("fyre.clipboard"), QStringLiteral("readText"), QStringLiteral("{}"));
+        QVERIFY(rRes.has_value() && rRes->contains(QStringLiteral("hello-fyre")));
+
+        const auto pickRes = engine.host()->invokeCapability(
+            QStringLiteral("fyre.filePicker"), QStringLiteral("pickFile"), QStringLiteral("{}"));
+        QVERIFY(pickRes.has_value() && pickRes->contains(QStringLiteral("/tmp/demo.vml")));
+
+        const auto shareOk = engine.host()->invokeCapability(
+            QStringLiteral("fyre.share"), QStringLiteral("share"),
+            QStringLiteral("{\"url\":\"https://fyre.dev\"}"));
+        QVERIFY(shareOk.has_value() && shareOk->contains(QStringLiteral("\"shared\":true")));
+        QCOMPARE(sharedUrl, QStringLiteral("https://fyre.dev"));
+
+        // Unsafe URL rejected by share capability
+        const auto shareBad = engine.host()->invokeCapability(
+            QStringLiteral("fyre.share"), QStringLiteral("share"),
+            QStringLiteral("{\"url\":\"javascript:alert(1)\"}"));
+        QVERIFY(shareBad.has_value() && shareBad->contains(QStringLiteral("UNSAFE_URL")));
+    }
+
+    void testEnvironmentMonitorAndDevToolsIntegration() {
+        FyreEngine engine;
+        FyreTabSession* tab = engine.openTab();
+
+        engine.environmentMonitor()->setReducedMotion(true);
+        engine.environmentMonitor()->setHighContrast(true);
+        engine.environmentMonitor()->setSafeAreaInsets(12.0, 24.0, 4.0, 4.0, 0.0);
+        QVERIFY(tab->reducedMotion());
+        QVERIFY(engine.acceptHeader().contains(QStringLiteral("contrast=high")));
+
+        DevToolsOptions opts;
+        opts.enabled = true;
+        opts.port = 9333;
+        const auto info = engine.startDevTools(opts);
+        QVERIFY(info.has_value() && info->active);
+        QVERIFY(engine.devToolsInfo().has_value() && engine.devToolsInfo()->active);
+        engine.stopDevTools();
+    }
+
+    void testSwiftUiParityControlsRenderZeroQmlWarnings() {
+        static QStringList warnings;
+        warnings.clear();
+
+        QtMessageHandler prev = qInstallMessageHandler([](QtMsgType type, const QMessageLogContext&, const QString& msg) {
+            if (type == QtWarningMsg || type == QtCriticalMsg || type == QtFatalMsg) {
+                warnings.append(msg);
+            }
+        });
+
+        FyreEngine engine;
+        engine.localMockHost()->registerStaticRoute(
+            QStringLiteral("/parity-all"),
+            QStringLiteral(
+                "<!doctype qt+vml><vml><body>"
+                "<NavigationStack>"
+                "  <Section header=\"Containers\" footer=\"All SwiftUI-parity containers\">"
+                "    <GroupBox title=\"Group\"><LabeledContent label=\"Key\" value=\"Val\"/></GroupBox>"
+                "    <DisclosureGroup title=\"More\" isExpanded=\"true\"><Text>Inside</Text></DisclosureGroup>"
+                "    <List><Text>Item 1</Text><Text>Item 2</Text></List>"
+                "    <Table headers=\"Name,Role\"><RowLayout><Text>Ada</Text><Text>Engineer</Text></RowLayout></Table>"
+                "    <Form><Stepper label=\"Count\" value=\"3\" min=\"0\" max=\"10\"/></Form>"
+                "    <LazyVStack><Text>LV</Text></LazyVStack>"
+                "    <LazyHStack><Text>LH</Text></LazyHStack>"
+                "    <LazyVGrid columns=\"2\"><Text>G1</Text><Text>G2</Text></LazyVGrid>"
+                "    <LazyHGrid columns=\"2\"><Text>H1</Text><Text>H2</Text></LazyHGrid>"
+                "    <TabView currentIndex=\"0\"><Card title=\"One\"><Text>T1</Text></Card><Card title=\"Two\"><Text>T2</Text></Card></TabView>"
+                "    <HSplitView height=\"120\"><Text>Left</Text><Text>Right</Text></HSplitView>"
+                "    <VSplitView height=\"120\"><Text>Top</Text><Text>Bottom</Text></VSplitView>"
+                "    <NavigationSplitView height=\"120\"><Text>Side</Text><Text>Detail</Text></NavigationSplitView>"
+                "  </Section>"
+                "  <Section header=\"Controls &amp; Shapes\">"
+                "    <NavigationLink destination=\"/parity-all\">Nav Link</NavigationLink>"
+                "    <Menu title=\"Actions\"><Button>Copy</Button></Menu>"
+                "    <Picker label=\"API\" options=\"Metal,Vulkan\" selection=\"Metal\"/>"
+                "    <ComboBox label=\"Mode\" options=\"Fast,Accurate\" selection=\"Fast\"/>"
+                "    <DatePicker label=\"Date\" value=\"2026-12-13\"/>"
+                "    <ColorPicker label=\"Tint\" value=\"#7aa2f7\"/>"
+                "    <Gauge value=\"72\" min=\"0\" max=\"100\" label=\"Load\"/>"
+                "    <Gauge value=\"45\" min=\"0\" max=\"100\" gaugeStyle=\"circular\"/>"
+                "    <ZStack><Circle size=\"48\" style=\"fill('#7aa2f7');\"/><Text>Z</Text></ZStack>"
+                "    <Rectangle width=\"60\" height=\"24\" style=\"fill('#9ece6a');\"/>"
+                "    <RoundedRectangle cornerRadius=\"8\" width=\"60\" height=\"24\" style=\"stroke('#7aa2f7', lineWidth: 2);\"/>"
+                "    <Capsule width=\"64\" height=\"24\" style=\"fill('#bb9af7');\"/>"
+                "    <Ellipse width=\"64\" height=\"32\" style=\"trim(from: 0.0, to: 0.7); stroke('#e0af68', lineWidth: 3);\"/>"
+                "    <KeyframeAnimator running=\"false\">KF</KeyframeAnimator>"
+                "    <AsyncImage url=\"image://fyre/aurora\" width=\"120\" height=\"60\"/>"
+                "    <ContentUnavailableView title=\"Empty\" description=\"Nothing here\"/>"
+                "    <Dialog title=\"Confirm\" open=\"false\"><Text>Dialog body</Text></Dialog>"
+                "  </Section>"
+                "</NavigationStack>"
+                "</body></vml>"));
+
+        FyreTabSession* tab = engine.openTab(QStringLiteral("/parity-all"));
+        QCOMPARE(tab->diagnosticCount(), 0);
+
+        QQmlEngine qmlEngine;
+        FyreEngine::registerQmlImageProvider(&qmlEngine);
+        QQmlComponent viewComp(&qmlEngine, QUrl(QStringLiteral("qrc:/qt/qml/Fyre/Qt/FyreView.qml")));
+        QVERIFY2(viewComp.isReady(), qPrintable(viewComp.errorString()));
+
+        std::unique_ptr<QObject> instance(viewComp.createWithInitialProperties({
+            {QStringLiteral("engine"), QVariant::fromValue(&engine)},
+            {QStringLiteral("session"), QVariant::fromValue(tab)},
+            {QStringLiteral("theme"), engine.theme()},
+            {QStringLiteral("width"), 980},
+            {QStringLiteral("height"), 760},
+        }));
+        QVERIFY2(instance != nullptr, qPrintable(viewComp.errorString()));
+        QCoreApplication::processEvents();
+
+        qInstallMessageHandler(prev);
+
+        QVERIFY2(warnings.isEmpty(),
+                 qPrintable(QStringLiteral("Unexpected QML warnings in parity controls:\n") + warnings.join(u'\n')));
     }
 };
 

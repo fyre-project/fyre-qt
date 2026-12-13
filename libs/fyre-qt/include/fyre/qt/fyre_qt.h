@@ -1,8 +1,16 @@
 #pragma once
 
+#include "fyre/qt/fyre_capabilities.h"
+#include "fyre/qt/fyre_diagnostics.h"
+#include "fyre/qt/fyre_element_registry.h"
 #include "fyre/qt/fyre_engine.h"
+#include "fyre/qt/fyre_environment.h"
 #include "fyre/qt/fyre_font_registry.h"
+#include "fyre/qt/fyre_image_loader.h"
 #include "fyre/qt/fyre_image_provider.h"
+#include "fyre/qt/fyre_navigation.h"
+#include "fyre/qt/fyre_network_monitor.h"
 #include "fyre/qt/fyre_store.h"
 #include "fyre/qt/fyre_style_parser.h"
 #include "fyre/qt/fyre_theme.h"
+#include "fyre/qt/fyre_window_coordinator.h"

@@ -5,6 +5,7 @@
 #include <QCommandLineParser>
 #include <QDir>
 #include <QFileInfo>
+#include <QFont>
 #include <QGuiApplication>
 #include <QIcon>
 #include <QQmlApplicationEngine>
@@ -17,6 +18,11 @@
 
 int main(int argc, char* argv[]) {
     QGuiApplication app(argc, argv);
+    if (QGuiApplication::platformName() == QLatin1StringView("offscreen")) {
+        QFont::insertSubstitution(QStringLiteral("Sans Serif"), QStringLiteral("Helvetica"));
+        QFont::insertSubstitution(QStringLiteral("Monospace"), QStringLiteral("Menlo"));
+        app.setFont(QFont(QStringLiteral("Helvetica"), 13));
+    }
     app.setApplicationName(QStringLiteral("FyreQtShowcase"));
     app.setApplicationVersion(QStringLiteral("0.1.0"));
     app.setOrganizationName(QStringLiteral("Fyre"));
@@ -105,6 +111,12 @@ int main(int argc, char* argv[]) {
     qmlEngine.load(QUrl(QStringLiteral("qrc:/fyre/showcase/Main.qml")));
     if (qmlEngine.rootObjects().isEmpty()) {
         return 1;
+    }
+
+    if (auto* mainWin = qobject_cast<QQuickWindow*>(qmlEngine.rootObjects().first())) {
+        if (controller.engine() != nullptr && controller.engine()->environmentMonitor() != nullptr) {
+            controller.engine()->environmentMonitor()->attachWindow(mainWin);
+        }
     }
 
     const QString screenshotPath = parser.value(screenshotOpt).trimmed();

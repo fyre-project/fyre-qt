@@ -3,6 +3,9 @@
 #include "fyre/showcase/showcase_documents.h"
 
 #include <QElapsedTimer>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QRegularExpression>
 
 #include <algorithm>
 #include <cmath>
@@ -123,6 +126,14 @@ QString ShowcaseController::qtVssSource() const {
 
 QString ShowcaseController::tokensVssSource() const {
     return ShowcaseDocuments::tokensVss();
+}
+
+QString ShowcaseController::currentManifestJson() const {
+    return m_engine != nullptr ? m_engine->currentDialectManifestJson() : QString{};
+}
+
+bool ShowcaseController::reducedMotion() const {
+    return m_session != nullptr && m_session->reducedMotion();
 }
 
 bool ShowcaseController::simulatedOffline() const {
@@ -276,7 +287,110 @@ void ShowcaseController::setTargetPlatform(const QString& target) {
 
 void ShowcaseController::setSimulatedOffline(bool offline) {
     m_host->setSimulatedOffline(offline);
+    if (m_engine != nullptr && m_engine->networkMonitor() != nullptr) {
+        fyre::bridge::ReachabilityState rs;
+        rs.isConnected = !offline;
+        rs.interfaceKind = offline ? QStringLiteral("none") : QStringLiteral("wifi");
+        m_engine->networkMonitor()->setSimulatedReachability(rs);
+    }
     emit lifecycleStateChanged();
+}
+
+void ShowcaseController::simulateLifecycleState(const QString& state) {
+    if (m_session == nullptr) {
+        return;
+    }
+    const QString s = state.trimmed().toLower();
+    const auto tabId = static_cast<fyre::bridge::TabId>(m_session->tabId());
+
+    if (s == QLatin1StringView("online")) {
+        m_host->setSimulatedOffline(false);
+        m_host->clearAllSimulatedStatusOverrides();
+        setSimulatedOffline(false);
+        m_host->reload(tabId);
+    } else if (s == QLatin1StringView("offline")) {
+        setSimulatedOffline(true);
+        m_host->navigate(tabId, QStringLiteral("/lifecycle/uncached"));
+    } else if (s == QLatin1StringView("connecting")) {
+        m_host->simulateConnectionState(tabId, fyre::bridge::ConnectionState::Connecting);
+    } else if (s == QLatin1StringView("error-503")) {
+        m_host->setSimulatedOffline(false);
+        m_host->navigate(tabId, QStringLiteral("/lifecycle/error-503"));
+    } else if (s == QLatin1StringView("launch")) {
+        m_host->simulateConnectionState(tabId, fyre::bridge::ConnectionState::Launch);
+    } else if (s == QLatin1StringView("pressure-warning")) {
+        m_engine->handleMemoryPressure(fyre::bridge::MemoryPressureLevel::Warning);
+    } else if (s == QLatin1StringView("pressure-critical")) {
+        m_engine->handleMemoryPressure(fyre::bridge::MemoryPressureLevel::Critical);
+    }
+    emit lifecycleStateChanged();
+}
+
+void ShowcaseController::setReducedMotion(bool reduced) {
+    if (m_engine != nullptr && m_engine->environmentMonitor() != nullptr) {
+        m_engine->environmentMonitor()->setReducedMotion(reduced);
+    } else if (m_session != nullptr) {
+        m_session->setReducedMotion(reduced);
+    }
+    emit lifecycleStateChanged();
+}
+
+QString ShowcaseController::lineNumbersText(const QString& source) const {
+    const int lines = std::max(1, static_cast<int>(source.count(u'\n')) + 1);
+    QStringList nums;
+    nums.reserve(lines);
+    for (int i = 1; i <= lines; ++i) {
+        nums.append(QString::number(i));
+    }
+    return nums.join(u'\n');
+}
+
+QString ShowcaseController::highlightSourceHtml(const QString& source, const QString& kind) const {
+    const QVariantMap pal = theme();
+    const QString cTag = pal.value(QStringLiteral("accent"), QStringLiteral("#7aa2f7")).toString();
+    const QString cAttr = pal.value(QStringLiteral("info"), QStringLiteral("#7dcfff")).toString();
+    const QString cStr = pal.value(QStringLiteral("success"), QStringLiteral("#9ece6a")).toString();
+    const QString cKw = pal.value(QStringLiteral("warning"), QStringLiteral("#e0af68")).toString();
+    const QString cMuted = pal.value(QStringLiteral("textMuted"), QStringLiteral("#565f89")).toString();
+
+    QString escaped = source.toHtmlEscaped();
+    const QString k = kind.trimmed().toLower();
+    if (k == QLatin1StringView("vml")) {
+        // Highlight strings first, then attributes, then tag names
+        static const QRegularExpression kStrRe(QStringLiteral("&quot;[^&]*?&quot;"));
+        escaped.replace(kStrRe, QStringLiteral("<span style=\"color:%1\">\\0</span>").arg(cStr));
+        static const QRegularExpression kTagRe(QStringLiteral("(&lt;/?)([A-Za-z][A-Za-z0-9_-]*)"));
+        escaped.replace(kTagRe, QStringLiteral("\\1<span style=\"color:%1;font-weight:600\">\\2</span>").arg(cTag));
+        static const QRegularExpression kAttrRe(QStringLiteral("\\b([a-zA-Z_:][a-zA-Z0-9_:-]*)(=)"));
+        escaped.replace(kAttrRe, QStringLiteral("<span style=\"color:%1\">\\1</span>\\2").arg(cAttr));
+    } else if (k == QLatin1StringView("vss")) {
+        static const QRegularExpression kCommentRe(QStringLiteral("/\\*.*?\\*/"), QRegularExpression::DotMatchesEverythingOption);
+        escaped.replace(kCommentRe, QStringLiteral("<span style=\"color:%1\">\\0</span>").arg(cMuted));
+        static const QRegularExpression kAtRuleRe(QStringLiteral("@[a-zA-Z-]+"));
+        escaped.replace(kAtRuleRe, QStringLiteral("<span style=\"color:%1;font-weight:600\">\\0</span>").arg(cKw));
+        static const QRegularExpression kModRe(QStringLiteral("\\b([a-zA-Z_][a-zA-Z0-9_-]*)\\("));
+        escaped.replace(kModRe, QStringLiteral("<span style=\"color:%1\">\\1</span>(").arg(cAttr));
+        static const QRegularExpression kStrRe(QStringLiteral("&quot;[^&]*?&quot;"));
+        escaped.replace(kStrRe, QStringLiteral("<span style=\"color:%1\">\\0</span>").arg(cStr));
+    } else if (k == QLatin1StringView("json")) {
+        static const QRegularExpression kKeyRe(QStringLiteral("(&quot;[^&]+?&quot;)(\\s*:)"));
+        escaped.replace(kKeyRe, QStringLiteral("<span style=\"color:%1\">\\1</span>\\2").arg(cAttr));
+        static const QRegularExpression kValStrRe(QStringLiteral("(:\\s*)(&quot;[^&]*?&quot;)"));
+        escaped.replace(kValStrRe, QStringLiteral("\\1<span style=\"color:%1\">\\2</span>").arg(cStr));
+    }
+
+    return QStringLiteral("<pre style=\"margin:0;white-space:pre;font-family:Menlo,monospace;\">%1</pre>").arg(escaped);
+}
+
+bool ShowcaseController::copySourceToClipboard(const QString& text) const {
+    if (m_engine == nullptr) {
+        return false;
+    }
+    const QString payload = QString::fromUtf8(
+        QJsonDocument(QJsonObject{{QStringLiteral("text"), text}}).toJson(QJsonDocument::Compact));
+    const QString result = m_engine->capabilities().invokeJson(
+        QStringLiteral("fyre.clipboard"), QStringLiteral("writeText"), payload);
+    return result.contains(QLatin1StringView("\"ok\":true"));
 }
 
 void ShowcaseController::syncDesktopNativeRoute() {

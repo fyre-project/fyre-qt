@@ -1,11 +1,20 @@
 #include "fyre/qt/fyre_style_parser.h"
 
+#include "fyre/qt/fyre_diagnostics.h"
+
 #include <QColor>
 #include <QFont>
+#include <QHash>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QRegularExpression>
+#include <QUrl>
 
 #include <algorithm>
 #include <cmath>
+#include <list>
+#include <string>
+#include <unordered_map>
 
 namespace fyre::qt {
 
@@ -15,8 +24,51 @@ using fyre::bridge::Diagnostic;
 using fyre::bridge::DiagnosticSeverity;
 using fyre::bridge::NodeId;
 
+struct CustomModifierEntry {
+    QString rawName;
+    ModifierContext context = ModifierContext::View;
+    FyreQtStyleParser::CustomModifierHandler handler;
+};
+
+struct CachedStyleValue {
+    FyreQtStyle style;
+    QVector<Diagnostic> diagnostics;
+};
+
+struct StyleParserState {
+    QMutex mutex;
+    QHash<QString, CustomModifierEntry> customModifiers;
+    quint64 generation = 1;
+    quint64 cacheHits = 0;
+    quint64 cacheMisses = 0;
+
+    using LruList = std::list<std::pair<std::string, CachedStyleValue>>;
+    LruList lruOrder;
+    std::unordered_map<std::string, LruList::iterator> lruIndex;
+};
+
+StyleParserState& parserState() {
+    static StyleParserState state;
+    return state;
+}
+
 bool isIdentStart(QChar ch) {
     return ch.isLetter() || ch == u'_';
+}
+
+bool isIdentChar(QChar ch) {
+    return ch.isLetterOrNumber() || ch == u'_' || ch == u'-';
+}
+
+QString normalizeModifierName(QStringView rawName) {
+    QString out;
+    out.reserve(rawName.size());
+    for (QChar ch : rawName) {
+        if (ch != u'-' && ch != u'_') {
+            out.append(ch.toLower());
+        }
+    }
+    return out;
 }
 
 QString unquote(QStringView raw) {
@@ -44,6 +96,14 @@ QString unquote(QStringView raw) {
         return out;
     }
     return trimmed.toString();
+}
+
+QString stripLeadingDotEnum(QStringView raw) {
+    QString s = unquote(raw).trimmed();
+    if (s.startsWith(u'.') && s.size() > 1 && s[1].isLetter()) {
+        s.remove(0, 1);
+    }
+    return s;
 }
 
 QStringList splitTopLevel(QStringView input, QChar delimiter) {
@@ -99,15 +159,34 @@ QStringList splitTopLevel(QStringView input, QChar delimiter) {
 void addWarning(
     QVector<Diagnostic>* diagnostics,
     std::optional<NodeId> nodeId,
-    const QString& code,
+    QAnyStringView code,
     const QString& message) {
     if (diagnostics != nullptr) {
-        diagnostics->append(Diagnostic{DiagnosticSeverity::Warning, code, message, nodeId});
+        diagnostics->append(Diagnostic{DiagnosticSeverity::Warning, code.toString(), message, nodeId});
     }
 }
 
-std::optional<double> parseNumber(QStringView raw) {
+std::optional<double> parseNumber(QStringView raw, bool* wasNonFinite = nullptr) {
+    if (wasNonFinite != nullptr) {
+        *wasNonFinite = false;
+    }
     QString s = unquote(raw).trimmed();
+    if (s.compare(QLatin1StringView("nan"), Qt::CaseInsensitive) == 0
+        || s.compare(QLatin1StringView("inf"), Qt::CaseInsensitive) == 0
+        || s.compare(QLatin1StringView("-inf"), Qt::CaseInsensitive) == 0
+        || s.compare(QLatin1StringView("+inf"), Qt::CaseInsensitive) == 0
+        || s.compare(QLatin1StringView("infinity"), Qt::CaseInsensitive) == 0
+        || s.compare(QLatin1StringView("-infinity"), Qt::CaseInsensitive) == 0) {
+        if (wasNonFinite != nullptr) {
+            *wasNonFinite = true;
+        }
+        return std::nullopt;
+    }
+    if (s.startsWith(QLatin1StringView(".degrees("), Qt::CaseInsensitive) && s.endsWith(u')')) {
+        s = s.mid(9, s.size() - 10).trimmed();
+    } else if (s.startsWith(QLatin1StringView("degrees("), Qt::CaseInsensitive) && s.endsWith(u')')) {
+        s = s.mid(8, s.size() - 9).trimmed();
+    }
     if (s.endsWith(QLatin1StringView("px"), Qt::CaseInsensitive)) {
         s.chop(2);
         s = s.trimmed();
@@ -120,14 +199,20 @@ std::optional<double> parseNumber(QStringView raw) {
     }
     bool ok = false;
     const double val = s.toDouble(&ok);
-    if (!ok || !std::isfinite(val)) {
+    if (!ok) {
+        return std::nullopt;
+    }
+    if (!std::isfinite(val)) {
+        if (wasNonFinite != nullptr) {
+            *wasNonFinite = true;
+        }
         return std::nullopt;
     }
     return val;
 }
 
 std::optional<bool> parseBool(QStringView raw) {
-    const QString s = unquote(raw).trimmed().toLower();
+    const QString s = stripLeadingDotEnum(raw).toLower();
     if (s == QLatin1StringView("true") || s == QLatin1StringView("1") || s == QLatin1StringView("yes")) {
         return true;
     }
@@ -138,15 +223,39 @@ std::optional<bool> parseBool(QStringView raw) {
 }
 
 std::optional<QString> parseColor(QStringView raw) {
-    const QString s = unquote(raw).trimmed();
+    const QString s = stripLeadingDotEnum(raw).trimmed();
     if (s.isEmpty()) {
         return std::nullopt;
     }
-    if (s.compare(QLatin1StringView("transparent"), Qt::CaseInsensitive) == 0) {
+    const QString lowered = s.toLower();
+    if (lowered == QLatin1StringView("transparent") || lowered == QLatin1StringView("clear")) {
         return QStringLiteral("transparent");
     }
+    if (lowered == QLatin1StringView("primary")) {
+        return QStringLiteral("#c0caf5");
+    }
+    if (lowered == QLatin1StringView("secondary")) {
+        return QStringLiteral("#9aa5ce");
+    }
+    if (lowered == QLatin1StringView("accent") || lowered == QLatin1StringView("blue")) {
+        return QStringLiteral("#7aa2f7");
+    }
+    if (lowered == QLatin1StringView("green") || lowered == QLatin1StringView("mint")) {
+        return QStringLiteral("#9ece6a");
+    }
+    if (lowered == QLatin1StringView("orange") || lowered == QLatin1StringView("yellow")) {
+        return QStringLiteral("#e0af68");
+    }
+    if (lowered == QLatin1StringView("red") || lowered == QLatin1StringView("pink")) {
+        return QStringLiteral("#f7768e");
+    }
+    if (lowered == QLatin1StringView("purple") || lowered == QLatin1StringView("indigo")) {
+        return QStringLiteral("#bb9af7");
+    }
+    if (lowered == QLatin1StringView("cyan") || lowered == QLatin1StringView("teal")) {
+        return QStringLiteral("#7dcfff");
+    }
 
-    // Handle rgba(r, g, b, a) / rgb(r, g, b)
     static const QRegularExpression kRgbaRe(
         QStringLiteral("^rgba?\\(\\s*(\\d{1,3})\\s*,\\s*(\\d{1,3})\\s*,\\s*(\\d{1,3})(?:\\s*,\\s*([0-9.]+))?\\s*\\)$"),
         QRegularExpression::CaseInsensitiveOption);
@@ -178,8 +287,8 @@ std::optional<QString> parseColor(QStringView raw) {
 }
 
 std::optional<int> parseFontWeight(QStringView raw) {
-    const QString s = unquote(raw).trimmed().toLower();
-    if (s == QLatin1StringView("thin")) {
+    const QString s = stripLeadingDotEnum(raw).toLower();
+    if (s == QLatin1StringView("thin") || s == QLatin1StringView("ultralight")) {
         return static_cast<int>(QFont::Thin);
     }
     if (s == QLatin1StringView("extralight") || s == QLatin1StringView("extra-light")) {
@@ -200,10 +309,10 @@ std::optional<int> parseFontWeight(QStringView raw) {
     if (s == QLatin1StringView("bold")) {
         return static_cast<int>(QFont::Bold);
     }
-    if (s == QLatin1StringView("extrabold") || s == QLatin1StringView("extra-bold")) {
+    if (s == QLatin1StringView("extrabold") || s == QLatin1StringView("extra-bold") || s == QLatin1StringView("heavy")) {
         return static_cast<int>(QFont::ExtraBold);
     }
-    if (s == QLatin1StringView("black") || s == QLatin1StringView("heavy")) {
+    if (s == QLatin1StringView("black")) {
         return static_cast<int>(QFont::Black);
     }
     if (const auto num = parseNumber(s); num.has_value()) {
@@ -215,23 +324,50 @@ std::optional<int> parseFontWeight(QStringView raw) {
     return std::nullopt;
 }
 
-struct ParsedArgs {
-    QStringList positional;
-    QMap<QString, QString> named;
-};
+std::optional<double> parseNamedFontTokenSize(QStringView raw) {
+    const QString s = stripLeadingDotEnum(raw).toLower();
+    if (s == QLatin1StringView("largetitle")) return 28.0;
+    if (s == QLatin1StringView("title")) return 22.0;
+    if (s == QLatin1StringView("title2")) return 19.0;
+    if (s == QLatin1StringView("title3")) return 17.0;
+    if (s == QLatin1StringView("headline")) return 15.0;
+    if (s == QLatin1StringView("subheadline")) return 13.0;
+    if (s == QLatin1StringView("body")) return 14.0;
+    if (s == QLatin1StringView("callout")) return 14.0;
+    if (s == QLatin1StringView("footnote")) return 12.0;
+    if (s == QLatin1StringView("caption") || s == QLatin1StringView("caption2")) return 11.0;
+    return std::nullopt;
+}
 
-ParsedArgs parseModifierArgs(QStringView argText) {
-    ParsedArgs out;
+std::optional<QString> parseDollarBinding(QStringView raw) {
+    const QString s = raw.trimmed().toString();
+    if (s.size() >= 2 && s.front() == u'$' && isIdentStart(s[1])) {
+        const QString attr = s.mid(1);
+        for (QChar ch : attr) {
+            if (!isIdentChar(ch)) {
+                return std::nullopt;
+            }
+        }
+        return attr;
+    }
+    return std::nullopt;
+}
+
+ParsedModifierCall parseModifierCall(const QString& modName, QStringView argText) {
+    ParsedModifierCall out;
+    out.rawName = modName;
+    out.normalizedName = normalizeModifierName(modName);
+    out.rawArgs = argText.toString();
+
     const QStringList parts = splitTopLevel(argText, u',');
     for (const QString& part : parts) {
         if (part.isEmpty()) {
             continue;
         }
-        // Check for top-level '=' (named parameter like width=1 or horizontal=14)
         int parenDepth = 0;
         QChar quote;
         bool escaped = false;
-        qsizetype eqPos = -1;
+        qsizetype sepPos = -1;
         for (qsizetype i = 0; i < part.size(); ++i) {
             const QChar ch = part[i];
             if (escaped) {
@@ -254,15 +390,26 @@ ParsedArgs parseModifierArgs(QStringView argText) {
                 if (parenDepth > 0) {
                     --parenDepth;
                 }
-            } else if (ch == u'=' && parenDepth == 0) {
-                eqPos = i;
-                break;
+            } else if ((ch == u'=' || ch == u':') && parenDepth == 0) {
+                // Distinguish named parameter `label: value` / `label=value` from URLs like `https://...`
+                const QString candidateKey = part.left(i).trimmed();
+                bool keyValid = !candidateKey.isEmpty() && isIdentStart(candidateKey.front());
+                for (QChar kc : candidateKey) {
+                    if (!isIdentChar(kc)) {
+                        keyValid = false;
+                        break;
+                    }
+                }
+                if (keyValid && !(ch == u':' && i + 2 < part.size() && part[i + 1] == u'/' && part[i + 2] == u'/')) {
+                    sepPos = i;
+                    break;
+                }
             }
         }
 
-        if (eqPos > 0) {
-            const QString key = part.left(eqPos).trimmed().toLower();
-            const QString val = part.mid(eqPos + 1).trimmed();
+        if (sepPos > 0) {
+            const QString key = part.left(sepPos).trimmed().toLower();
+            const QString val = part.mid(sepPos + 1).trimmed();
             out.named.insert(key, val);
         } else {
             out.positional.append(part);
@@ -272,7 +419,7 @@ ParsedArgs parseModifierArgs(QStringView argText) {
 }
 
 bool applyEdgeInsets(
-    const ParsedArgs& args,
+    const ParsedModifierCall& args,
     double& top,
     double& right,
     double& bottom,
@@ -284,9 +431,11 @@ bool applyEdgeInsets(
 
     if (!args.positional.isEmpty()) {
         if (args.positional.size() == 1) {
-            const auto v = parseNumber(args.positional[0]);
+            bool nonFin = false;
+            const auto v = parseNumber(args.positional[0], &nonFin);
             if (!v.has_value() || *v < 0.0) {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
+                addWarning(diagnostics, nodeId,
+                    (nonFin || (v.has_value() && *v < 0.0)) ? DiagnosticCodes::kAttributeSanitized : DiagnosticCodes::kInvalidModifierArg,
                     QStringLiteral("Invalid numeric value '%1' in %2().").arg(args.positional[0], modName));
                 return false;
             }
@@ -296,7 +445,7 @@ bool applyEdgeInsets(
             const auto v = parseNumber(args.positional[0]);
             const auto h = parseNumber(args.positional[1]);
             if (!v.has_value() || !h.has_value() || *v < 0.0 || *h < 0.0) {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
+                addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
                     QStringLiteral("Invalid values in %1().").arg(modName));
                 return false;
             }
@@ -310,7 +459,7 @@ bool applyEdgeInsets(
             const auto l = parseNumber(args.positional[3]);
             if (!t.has_value() || !r.has_value() || !b.has_value() || !l.has_value()
                 || *t < 0.0 || *r < 0.0 || *b < 0.0 || *l < 0.0) {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
+                addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
                     QStringLiteral("Invalid 4-side values in %1().").arg(modName));
                 return false;
             }
@@ -320,16 +469,18 @@ bool applyEdgeInsets(
             left = *l;
             appliedAny = true;
         } else {
-            addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
+            addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
                 QStringLiteral("Unexpected positional argument count in %1().").arg(modName));
             return false;
         }
     }
 
     for (auto it = args.named.cbegin(); it != args.named.cend(); ++it) {
-        const auto val = parseNumber(it.value());
+        bool nonFin = false;
+        const auto val = parseNumber(it.value(), &nonFin);
         if (!val.has_value() || *val < 0.0) {
-            addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
+            addWarning(diagnostics, nodeId,
+                (nonFin || (val.has_value() && *val < 0.0)) ? DiagnosticCodes::kAttributeSanitized : DiagnosticCodes::kInvalidModifierArg,
                 QStringLiteral("Invalid value '%1' for '%2' in %3().").arg(it.value(), it.key(), modName));
             continue;
         }
@@ -355,27 +506,824 @@ bool applyEdgeInsets(
             left = *val;
             appliedAny = true;
         } else {
-            addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
+            addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
                 QStringLiteral("Unknown named parameter '%1' in %2().").arg(it.key(), modName));
         }
     }
 
     if (!appliedAny) {
-        addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
+        addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
             QStringLiteral("Missing arguments in %1().").arg(modName));
     }
     return appliedAny;
 }
 
-QString normalizeModifierName(QStringView rawName) {
-    QString out;
-    out.reserve(rawName.size());
-    for (QChar ch : rawName) {
-        if (ch != u'-' && ch != u'_') {
-            out.append(ch.toLower());
-        }
+const QHash<QString, ModifierContext>& builtInModifierContexts() {
+    static const QHash<QString, ModifierContext> kMap = {
+        // Generic View modifiers
+        {QStringLiteral("color"), ModifierContext::View},
+        {QStringLiteral("foreground"), ModifierContext::View},
+        {QStringLiteral("foregroundstyle"), ModifierContext::View},
+        {QStringLiteral("background"), ModifierContext::View},
+        {QStringLiteral("border"), ModifierContext::View},
+        {QStringLiteral("borderwidth"), ModifierContext::View},
+        {QStringLiteral("bordercolor"), ModifierContext::View},
+        {QStringLiteral("radius"), ModifierContext::View},
+        {QStringLiteral("cornerradius"), ModifierContext::View},
+        {QStringLiteral("padding"), ModifierContext::View},
+        {QStringLiteral("margins"), ModifierContext::View},
+        {QStringLiteral("margin"), ModifierContext::View},
+        {QStringLiteral("opacity"), ModifierContext::View},
+        {QStringLiteral("scale"), ModifierContext::View},
+        {QStringLiteral("scaleeffect"), ModifierContext::View},
+        {QStringLiteral("rotation"), ModifierContext::View},
+        {QStringLiteral("rotationeffect"), ModifierContext::View},
+        {QStringLiteral("offset"), ModifierContext::View},
+        {QStringLiteral("zindex"), ModifierContext::View},
+        {QStringLiteral("width"), ModifierContext::View},
+        {QStringLiteral("height"), ModifierContext::View},
+        {QStringLiteral("minwidth"), ModifierContext::View},
+        {QStringLiteral("minheight"), ModifierContext::View},
+        {QStringLiteral("maxwidth"), ModifierContext::View},
+        {QStringLiteral("maxheight"), ModifierContext::View},
+        {QStringLiteral("frame"), ModifierContext::View},
+        {QStringLiteral("fillwidth"), ModifierContext::View},
+        {QStringLiteral("fillheight"), ModifierContext::View},
+        {QStringLiteral("clip"), ModifierContext::View},
+        {QStringLiteral("clipped"), ModifierContext::View},
+        {QStringLiteral("visible"), ModifierContext::View},
+        {QStringLiteral("alignment"), ModifierContext::View},
+        {QStringLiteral("spacing"), ModifierContext::View},
+        {QStringLiteral("elevation"), ModifierContext::View},
+        {QStringLiteral("shadow"), ModifierContext::View},
+        // Text context-specific modifiers
+        {QStringLiteral("font"), ModifierContext::View},
+        {QStringLiteral("fontsize"), ModifierContext::View},
+        {QStringLiteral("fontweight"), ModifierContext::View},
+        {QStringLiteral("fontfamily"), ModifierContext::View},
+        {QStringLiteral("fontitalic"), ModifierContext::Text},
+        {QStringLiteral("fontmono"), ModifierContext::Text},
+        {QStringLiteral("bold"), ModifierContext::Text},
+        {QStringLiteral("italic"), ModifierContext::Text},
+        {QStringLiteral("underline"), ModifierContext::Text},
+        {QStringLiteral("strikethrough"), ModifierContext::Text},
+        {QStringLiteral("linelimit"), ModifierContext::View},
+        {QStringLiteral("kerning"), ModifierContext::Text},
+        // Image context-specific modifiers
+        {QStringLiteral("resizable"), ModifierContext::Image},
+        {QStringLiteral("aspectratio"), ModifierContext::View},
+        {QStringLiteral("contentmode"), ModifierContext::View},
+        // Shape context-specific modifiers
+        {QStringLiteral("fill"), ModifierContext::Shape},
+        {QStringLiteral("stroke"), ModifierContext::Shape},
+        {QStringLiteral("strokeborder"), ModifierContext::Shape},
+        {QStringLiteral("trim"), ModifierContext::Shape},
+        // Event & binding modifiers
+        {QStringLiteral("ontapgesture"), ModifierContext::Event},
+        {QStringLiteral("onlongpressgesture"), ModifierContext::Event},
+        {QStringLiteral("onappear"), ModifierContext::Event},
+        {QStringLiteral("ondisappear"), ModifierContext::Event},
+        {QStringLiteral("onsubmit"), ModifierContext::Event},
+        {QStringLiteral("onhover"), ModifierContext::Event},
+        {QStringLiteral("refreshable"), ModifierContext::Event},
+        {QStringLiteral("task"), ModifierContext::Event},
+        {QStringLiteral("sheet"), ModifierContext::Event},
+        {QStringLiteral("alert"), ModifierContext::Event},
+        {QStringLiteral("popover"), ModifierContext::Event},
+        {QStringLiteral("fullscreencover"), ModifierContext::Event},
+    };
+    return kMap;
+}
+
+bool preservesTextContext(QStringView norm) {
+    return norm == QLatin1StringView("color")
+        || norm == QLatin1StringView("foreground")
+        || norm == QLatin1StringView("foregroundstyle")
+        || norm == QLatin1StringView("font")
+        || norm == QLatin1StringView("fontsize")
+        || norm == QLatin1StringView("fontweight")
+        || norm == QLatin1StringView("fontfamily")
+        || norm == QLatin1StringView("linelimit");
+}
+
+bool isContextSpecificForElement(ModifierContext modCtx, ElementModifierCategory elemCat) {
+    if (elemCat == ElementModifierCategory::Text && modCtx == ModifierContext::Text) {
+        return true;
     }
-    return out;
+    if (elemCat == ElementModifierCategory::Image && modCtx == ModifierContext::Image) {
+        return true;
+    }
+    if (elemCat == ElementModifierCategory::Shape && modCtx == ModifierContext::Shape) {
+        return true;
+    }
+    return false;
+}
+
+std::optional<CustomModifierEntry> lookupCustomModifier(const QString& norm) {
+    auto& st = parserState();
+    QMutexLocker locker(&st.mutex);
+    const auto it = st.customModifiers.constFind(norm);
+    if (it == st.customModifiers.cend()) {
+        return std::nullopt;
+    }
+    return it.value();
+}
+
+bool applySingleModifier(
+    const QString& modName,
+    const QString& norm,
+    const ParsedModifierCall& args,
+    FyreQtStyle& style,
+    std::optional<NodeId> nodeId,
+    QVector<Diagnostic>* diagnostics) {
+    auto firstArg = [&]() -> QString {
+        if (!args.positional.isEmpty()) {
+            return args.positional.first();
+        }
+        if (!args.named.isEmpty()) {
+            return args.named.cbegin().value();
+        }
+        return args.rawArgs;
+    };
+
+    // Custom registered modifiers take precedence or extend built-ins
+    if (const auto custom = lookupCustomModifier(norm); custom.has_value() && custom->handler) {
+        QString err;
+        if (!custom->handler(args, style, err)) {
+            addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+                err.isEmpty() ? QStringLiteral("Invalid arguments for custom modifier '%1'.").arg(modName) : err);
+            return false;
+        }
+        return true;
+    }
+
+    if (norm == QLatin1StringView("color") || norm == QLatin1StringView("foreground")
+        || norm == QLatin1StringView("foregroundstyle")) {
+        if (const auto c = parseColor(firstArg()); c.has_value()) {
+            style.color = *c;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid color value '%1' in %2().").arg(firstArg(), modName));
+        return false;
+    }
+    if (norm == QLatin1StringView("background")) {
+        if (const auto c = parseColor(firstArg()); c.has_value()) {
+            style.background = *c;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid background color '%1'.").arg(firstArg()));
+        return false;
+    }
+    if (norm == QLatin1StringView("border")) {
+        bool any = false;
+        if (args.named.contains(QStringLiteral("width"))) {
+            bool nonFin = false;
+            if (const auto w = parseNumber(args.named.value(QStringLiteral("width")), &nonFin); w.has_value() && *w >= 0.0) {
+                style.borderWidth = *w;
+                any = true;
+            } else {
+                addWarning(diagnostics, nodeId, nonFin ? DiagnosticCodes::kAttributeSanitized : DiagnosticCodes::kInvalidModifierArg,
+                    QStringLiteral("Invalid border width '%1'.").arg(args.named.value(QStringLiteral("width"))));
+                return false;
+            }
+        }
+        if (args.named.contains(QStringLiteral("color"))) {
+            if (const auto c = parseColor(args.named.value(QStringLiteral("color"))); c.has_value()) {
+                style.borderColor = *c;
+                any = true;
+            } else {
+                addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+                    QStringLiteral("Invalid border color '%1'.").arg(args.named.value(QStringLiteral("color"))));
+                return false;
+            }
+        }
+        for (const QString& pos : args.positional) {
+            if (const auto w = parseNumber(pos); w.has_value() && *w >= 0.0) {
+                style.borderWidth = *w;
+                any = true;
+            } else if (const auto c = parseColor(pos); c.has_value()) {
+                style.borderColor = *c;
+                any = true;
+            } else {
+                addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+                    QStringLiteral("Invalid border argument '%1'.").arg(pos));
+                return false;
+            }
+        }
+        if (any && style.borderWidth < 0.0) {
+            style.borderWidth = 1.0;
+        }
+        if (!any) {
+            addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+                QStringLiteral("Empty border() modifier."));
+            return false;
+        }
+        return true;
+    }
+    if (norm == QLatin1StringView("borderwidth")) {
+        bool nonFin = false;
+        if (const auto w = parseNumber(firstArg(), &nonFin); w.has_value() && *w >= 0.0) {
+            style.borderWidth = *w;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, nonFin ? DiagnosticCodes::kAttributeSanitized : DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid borderWidth '%1'.").arg(firstArg()));
+        return false;
+    }
+    if (norm == QLatin1StringView("bordercolor")) {
+        if (const auto c = parseColor(firstArg()); c.has_value()) {
+            style.borderColor = *c;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid borderColor '%1'.").arg(firstArg()));
+        return false;
+    }
+    if (norm == QLatin1StringView("radius") || norm == QLatin1StringView("cornerradius")) {
+        bool nonFin = false;
+        if (const auto r = parseNumber(firstArg(), &nonFin); r.has_value() && *r >= 0.0) {
+            style.radius = *r;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, nonFin ? DiagnosticCodes::kAttributeSanitized : DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid radius '%1'.").arg(firstArg()));
+        return false;
+    }
+    if (norm == QLatin1StringView("padding")) {
+        return applyEdgeInsets(args, style.padTop, style.padRight, style.padBottom, style.padLeft,
+            modName, nodeId, diagnostics);
+    }
+    if (norm == QLatin1StringView("margins") || norm == QLatin1StringView("margin")) {
+        return applyEdgeInsets(args, style.marginTop, style.marginRight, style.marginBottom, style.marginLeft,
+            modName, nodeId, diagnostics);
+    }
+    if (norm == QLatin1StringView("opacity")) {
+        bool nonFin = false;
+        const auto o = parseNumber(firstArg(), &nonFin);
+        if (o.has_value() && *o >= 0.0 && *o <= 1.0) {
+            style.opacity = *o;
+            return true;
+        }
+        addWarning(diagnostics, nodeId,
+            (nonFin || o.has_value()) ? DiagnosticCodes::kAttributeSanitized : DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid opacity '%1' (expected 0.0..1.0).").arg(firstArg()));
+        return false;
+    }
+    if (norm == QLatin1StringView("scale") || norm == QLatin1StringView("scaleeffect")) {
+        bool nonFin = false;
+        if (const auto s = parseNumber(firstArg(), &nonFin); s.has_value() && *s >= 0.0) {
+            style.scale = *s;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, nonFin ? DiagnosticCodes::kAttributeSanitized : DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid scale '%1'.").arg(firstArg()));
+        return false;
+    }
+    if (norm == QLatin1StringView("rotation") || norm == QLatin1StringView("rotationeffect")) {
+        bool nonFin = false;
+        if (const auto r = parseNumber(firstArg(), &nonFin); r.has_value()) {
+            style.rotation = *r;
+            style.hasRotation = true;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, nonFin ? DiagnosticCodes::kAttributeSanitized : DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid rotation '%1'.").arg(firstArg()));
+        return false;
+    }
+    if (norm == QLatin1StringView("offset")) {
+        bool any = false;
+        if (args.named.contains(QStringLiteral("x"))) {
+            if (const auto v = parseNumber(args.named.value(QStringLiteral("x"))); v.has_value()) {
+                style.offsetX = *v;
+                any = true;
+            } else {
+                addWarning(diagnostics, nodeId, DiagnosticCodes::kAttributeSanitized, QStringLiteral("Invalid offset x."));
+                return false;
+            }
+        }
+        if (args.named.contains(QStringLiteral("y"))) {
+            if (const auto v = parseNumber(args.named.value(QStringLiteral("y"))); v.has_value()) {
+                style.offsetY = *v;
+                any = true;
+            } else {
+                addWarning(diagnostics, nodeId, DiagnosticCodes::kAttributeSanitized, QStringLiteral("Invalid offset y."));
+                return false;
+            }
+        }
+        if (!any && args.positional.size() >= 1) {
+            if (const auto vx = parseNumber(args.positional[0]); vx.has_value()) {
+                style.offsetX = *vx;
+                any = true;
+            }
+            if (args.positional.size() >= 2) {
+                if (const auto vy = parseNumber(args.positional[1]); vy.has_value()) {
+                    style.offsetY = *vy;
+                    any = true;
+                }
+            }
+        }
+        if (any) {
+            style.hasOffset = true;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg, QStringLiteral("Invalid offset() arguments."));
+        return false;
+    }
+    if (norm == QLatin1StringView("zindex")) {
+        bool nonFin = false;
+        if (const auto z = parseNumber(firstArg(), &nonFin); z.has_value()) {
+            style.zIndex = *z;
+            style.hasZIndex = true;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, nonFin ? DiagnosticCodes::kAttributeSanitized : DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid zIndex '%1'.").arg(firstArg()));
+        return false;
+    }
+    if (norm == QLatin1StringView("width")) {
+        bool nonFin = false;
+        if (const auto w = parseNumber(firstArg(), &nonFin); w.has_value() && *w >= 0.0) {
+            style.width = *w;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, nonFin ? DiagnosticCodes::kAttributeSanitized : DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid width '%1'.").arg(firstArg()));
+        return false;
+    }
+    if (norm == QLatin1StringView("height")) {
+        bool nonFin = false;
+        if (const auto h = parseNumber(firstArg(), &nonFin); h.has_value() && *h >= 0.0) {
+            style.height = *h;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, nonFin ? DiagnosticCodes::kAttributeSanitized : DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid height '%1'.").arg(firstArg()));
+        return false;
+    }
+    if (norm == QLatin1StringView("minwidth")) {
+        if (const auto w = parseNumber(firstArg()); w.has_value() && *w >= 0.0) {
+            style.minWidth = *w;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid minWidth '%1'.").arg(firstArg()));
+        return false;
+    }
+    if (norm == QLatin1StringView("minheight")) {
+        if (const auto h = parseNumber(firstArg()); h.has_value() && *h >= 0.0) {
+            style.minHeight = *h;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid minHeight '%1'.").arg(firstArg()));
+        return false;
+    }
+    if (norm == QLatin1StringView("maxwidth")) {
+        if (const auto w = parseNumber(firstArg()); w.has_value() && *w >= 0.0) {
+            style.maxWidth = *w;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid maxWidth '%1'.").arg(firstArg()));
+        return false;
+    }
+    if (norm == QLatin1StringView("maxheight")) {
+        if (const auto h = parseNumber(firstArg()); h.has_value() && *h >= 0.0) {
+            style.maxHeight = *h;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid maxHeight '%1'.").arg(firstArg()));
+        return false;
+    }
+    if (norm == QLatin1StringView("frame")) {
+        bool any = false;
+        for (auto it = args.named.cbegin(); it != args.named.cend(); ++it) {
+            const QString k = it.key();
+            if (k == QLatin1StringView("alignment")) {
+                style.alignment = stripLeadingDotEnum(it.value()).toLower();
+                any = true;
+                continue;
+            }
+            if (it.value().trimmed().compare(QLatin1StringView(".infinity"), Qt::CaseInsensitive) == 0
+                || it.value().trimmed().compare(QLatin1StringView("infinity"), Qt::CaseInsensitive) == 0) {
+                if (k == QLatin1StringView("maxwidth")) {
+                    style.fillWidth = true;
+                    any = true;
+                } else if (k == QLatin1StringView("maxheight")) {
+                    style.fillHeight = true;
+                    any = true;
+                }
+                continue;
+            }
+            bool nonFin = false;
+            const auto n = parseNumber(it.value(), &nonFin);
+            if (!n.has_value() || *n < 0.0) {
+                addWarning(diagnostics, nodeId, nonFin ? DiagnosticCodes::kAttributeSanitized : DiagnosticCodes::kInvalidModifierArg,
+                    QStringLiteral("Invalid frame(%1: %2).").arg(k, it.value()));
+                return false;
+            }
+            if (k == QLatin1StringView("width")) { style.width = *n; any = true; }
+            else if (k == QLatin1StringView("height")) { style.height = *n; any = true; }
+            else if (k == QLatin1StringView("minwidth")) { style.minWidth = *n; any = true; }
+            else if (k == QLatin1StringView("minheight")) { style.minHeight = *n; any = true; }
+            else if (k == QLatin1StringView("maxwidth")) { style.maxWidth = *n; any = true; }
+            else if (k == QLatin1StringView("maxheight")) { style.maxHeight = *n; any = true; }
+            else {
+                addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+                    QStringLiteral("Unknown frame() parameter '%1'.").arg(k));
+                return false;
+            }
+        }
+        if (!any) {
+            addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg, QStringLiteral("Empty frame() modifier."));
+            return false;
+        }
+        return true;
+    }
+    if (norm == QLatin1StringView("fillwidth")) {
+        if (args.rawArgs.isEmpty()) {
+            style.fillWidth = true;
+            return true;
+        }
+        if (const auto b = parseBool(firstArg()); b.has_value()) {
+            style.fillWidth = *b;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid boolean '%1' in fillWidth().").arg(firstArg()));
+        return false;
+    }
+    if (norm == QLatin1StringView("fillheight")) {
+        if (args.rawArgs.isEmpty()) {
+            style.fillHeight = true;
+            return true;
+        }
+        if (const auto b = parseBool(firstArg()); b.has_value()) {
+            style.fillHeight = *b;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid boolean '%1' in fillHeight().").arg(firstArg()));
+        return false;
+    }
+    if (norm == QLatin1StringView("font")) {
+        if (const auto sz = parseNamedFontTokenSize(firstArg()); sz.has_value()) {
+            style.fontSize = *sz;
+            if (stripLeadingDotEnum(firstArg()).toLower().startsWith(QLatin1StringView("title"))
+                || stripLeadingDotEnum(firstArg()).toLower() == QLatin1StringView("headline")
+                || stripLeadingDotEnum(firstArg()).toLower() == QLatin1StringView("largetitle")) {
+                style.fontWeight = static_cast<int>(QFont::DemiBold);
+            }
+            return true;
+        }
+        if (const auto sz = parseNumber(firstArg()); sz.has_value() && *sz > 0.0) {
+            style.fontSize = *sz;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid font() token '%1'.").arg(firstArg()));
+        return false;
+    }
+    if (norm == QLatin1StringView("fontsize")) {
+        if (const auto sz = parseNumber(firstArg()); sz.has_value() && *sz > 0.0) {
+            style.fontSize = *sz;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid fontSize '%1'.").arg(firstArg()));
+        return false;
+    }
+    if (norm == QLatin1StringView("fontweight")) {
+        if (const auto w = parseFontWeight(firstArg()); w.has_value()) {
+            style.fontWeight = *w;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid fontWeight '%1'.").arg(firstArg()));
+        return false;
+    }
+    if (norm == QLatin1StringView("fontfamily")) {
+        const QString fam = unquote(firstArg()).trimmed();
+        if (!fam.isEmpty()) {
+            style.fontFamily = fam;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg, QStringLiteral("Empty fontFamily()."));
+        return false;
+    }
+    if (norm == QLatin1StringView("fontitalic") || norm == QLatin1StringView("italic")) {
+        if (args.rawArgs.isEmpty()) {
+            style.fontItalic = true;
+            return true;
+        }
+        if (const auto b = parseBool(firstArg()); b.has_value()) {
+            style.fontItalic = *b;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid boolean '%1' in %2().").arg(firstArg(), modName));
+        return false;
+    }
+    if (norm == QLatin1StringView("bold")) {
+        const bool enable = args.rawArgs.isEmpty() ? true : parseBool(firstArg()).value_or(true);
+        style.fontWeight = enable ? static_cast<int>(QFont::Bold) : static_cast<int>(QFont::Normal);
+        return true;
+    }
+    if (norm == QLatin1StringView("underline")) {
+        style.underline = args.rawArgs.isEmpty() ? true : parseBool(firstArg()).value_or(true);
+        return true;
+    }
+    if (norm == QLatin1StringView("strikethrough")) {
+        style.strikethrough = args.rawArgs.isEmpty() ? true : parseBool(firstArg()).value_or(true);
+        return true;
+    }
+    if (norm == QLatin1StringView("linelimit")) {
+        if (const auto n = parseNumber(firstArg()); n.has_value() && *n >= 1.0) {
+            style.lineLimit = static_cast<int>(std::lround(*n));
+            return true;
+        }
+        addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid lineLimit '%1'.").arg(firstArg()));
+        return false;
+    }
+    if (norm == QLatin1StringView("kerning")) {
+        if (const auto k = parseNumber(firstArg()); k.has_value()) {
+            style.kerning = *k;
+            style.hasKerning = true;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid kerning '%1'.").arg(firstArg()));
+        return false;
+    }
+    if (norm == QLatin1StringView("fontmono")) {
+        if (args.rawArgs.isEmpty()) {
+            style.fontMono = true;
+            return true;
+        }
+        if (const auto b = parseBool(firstArg()); b.has_value()) {
+            style.fontMono = *b;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid boolean '%1' in fontMono().").arg(firstArg()));
+        return false;
+    }
+    if (norm == QLatin1StringView("resizable")) {
+        style.resizable = args.rawArgs.isEmpty() ? true : parseBool(firstArg()).value_or(true);
+        return true;
+    }
+    if (norm == QLatin1StringView("aspectratio") || norm == QLatin1StringView("contentmode")) {
+        const QString mode = stripLeadingDotEnum(
+            args.named.value(QStringLiteral("contentmode"), firstArg())).toLower();
+        if (mode == QLatin1StringView("fit") || mode == QLatin1StringView("fill")) {
+            style.contentMode = mode;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid contentMode '%1'.").arg(mode));
+        return false;
+    }
+    if (norm == QLatin1StringView("fill")) {
+        if (const auto c = parseColor(firstArg()); c.has_value()) {
+            style.fillColor = *c;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid fill color '%1'.").arg(firstArg()));
+        return false;
+    }
+    if (norm == QLatin1StringView("stroke") || norm == QLatin1StringView("strokeborder")) {
+        const bool isBorder = (norm == QLatin1StringView("strokeborder"));
+        bool any = false;
+        QString col;
+        double lw = -1.0;
+        if (args.named.contains(QStringLiteral("linewidth"))) {
+            if (const auto w = parseNumber(args.named.value(QStringLiteral("linewidth"))); w.has_value() && *w >= 0.0) {
+                lw = *w;
+                any = true;
+            } else {
+                addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg, QStringLiteral("Invalid stroke lineWidth."));
+                return false;
+            }
+        }
+        if (args.named.contains(QStringLiteral("color"))) {
+            if (const auto c = parseColor(args.named.value(QStringLiteral("color"))); c.has_value()) {
+                col = *c;
+                any = true;
+            } else {
+                addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg, QStringLiteral("Invalid stroke color."));
+                return false;
+            }
+        }
+        for (const QString& pos : args.positional) {
+            if (const auto w = parseNumber(pos); w.has_value() && *w >= 0.0) {
+                lw = *w;
+                any = true;
+            } else if (const auto c = parseColor(pos); c.has_value()) {
+                col = *c;
+                any = true;
+            } else {
+                addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+                    QStringLiteral("Invalid stroke argument '%1'.").arg(pos));
+                return false;
+            }
+        }
+        if (!any) {
+            addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg, QStringLiteral("Empty stroke() modifier."));
+            return false;
+        }
+        if (lw < 0.0) {
+            lw = 2.0;
+        }
+        if (isBorder) {
+            if (!col.isEmpty()) style.strokeBorderColor = col;
+            style.strokeBorderWidth = lw;
+        } else {
+            if (!col.isEmpty()) style.strokeColor = col;
+            style.strokeWidth = lw;
+        }
+        return true;
+    }
+    if (norm == QLatin1StringView("trim")) {
+        double from = 0.0;
+        double to = 1.0;
+        if (args.named.contains(QStringLiteral("from"))) {
+            const auto v = parseNumber(args.named.value(QStringLiteral("from")));
+            if (!v.has_value() || *v < 0.0 || *v > 1.0) {
+                addWarning(diagnostics, nodeId, DiagnosticCodes::kAttributeSanitized, QStringLiteral("Invalid trim(from:) value."));
+                return false;
+            }
+            from = *v;
+        } else if (args.positional.size() >= 1) {
+            const auto v = parseNumber(args.positional[0]);
+            if (!v.has_value() || *v < 0.0 || *v > 1.0) {
+                addWarning(diagnostics, nodeId, DiagnosticCodes::kAttributeSanitized, QStringLiteral("Invalid trim() from value."));
+                return false;
+            }
+            from = *v;
+        }
+        if (args.named.contains(QStringLiteral("to"))) {
+            const auto v = parseNumber(args.named.value(QStringLiteral("to")));
+            if (!v.has_value() || *v < 0.0 || *v > 1.0) {
+                addWarning(diagnostics, nodeId, DiagnosticCodes::kAttributeSanitized, QStringLiteral("Invalid trim(to:) value."));
+                return false;
+            }
+            to = *v;
+        } else if (args.positional.size() >= 2) {
+            const auto v = parseNumber(args.positional[1]);
+            if (!v.has_value() || *v < 0.0 || *v > 1.0) {
+                addWarning(diagnostics, nodeId, DiagnosticCodes::kAttributeSanitized, QStringLiteral("Invalid trim() to value."));
+                return false;
+            }
+            to = *v;
+        }
+        style.trimFrom = from;
+        style.trimTo = std::max(from, to);
+        style.hasTrim = true;
+        return true;
+    }
+    if (norm == QLatin1StringView("clip") || norm == QLatin1StringView("clipped")) {
+        if (args.rawArgs.isEmpty()) {
+            style.clip = true;
+            return true;
+        }
+        if (const auto b = parseBool(firstArg()); b.has_value()) {
+            style.clip = *b;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid boolean '%1' in clip().").arg(firstArg()));
+        return false;
+    }
+    if (norm == QLatin1StringView("visible")) {
+        if (const auto b = parseBool(firstArg()); b.has_value()) {
+            style.visible = *b;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid boolean '%1' in visible().").arg(firstArg()));
+        return false;
+    }
+    if (norm == QLatin1StringView("alignment")) {
+        const QString align = stripLeadingDotEnum(firstArg()).toLower();
+        if (align == QLatin1StringView("center") || align == QLatin1StringView("left")
+            || align == QLatin1StringView("leading") || align == QLatin1StringView("right")
+            || align == QLatin1StringView("trailing") || align == QLatin1StringView("top")
+            || align == QLatin1StringView("bottom")) {
+            if (align == QLatin1StringView("leading")) style.alignment = QStringLiteral("left");
+            else if (align == QLatin1StringView("trailing")) style.alignment = QStringLiteral("right");
+            else style.alignment = align;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid alignment '%1'.").arg(align));
+        return false;
+    }
+    if (norm == QLatin1StringView("spacing")) {
+        if (const auto sp = parseNumber(firstArg()); sp.has_value() && *sp >= 0.0) {
+            style.spacing = *sp;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid spacing '%1'.").arg(firstArg()));
+        return false;
+    }
+    if (norm == QLatin1StringView("elevation") || norm == QLatin1StringView("shadow")) {
+        const QString val = args.named.value(QStringLiteral("radius"), firstArg());
+        if (const auto el = parseNumber(val); el.has_value() && *el >= 0.0) {
+            style.elevation = *el;
+            return true;
+        }
+        addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+            QStringLiteral("Invalid elevation/shadow '%1'.").arg(val));
+        return false;
+    }
+
+    // Event-dispatching modifiers
+    if (norm == QLatin1StringView("ontapgesture")) {
+        const QString evName = unquote(args.named.value(QStringLiteral("perform"),
+            args.named.value(QStringLiteral("action"), firstArg()))).trimmed();
+        if (evName.isEmpty()) {
+            addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg, QStringLiteral("Missing event name in onTapGesture()."));
+            return false;
+        }
+        int count = 1;
+        if (args.named.contains(QStringLiteral("count"))) {
+            if (const auto n = parseNumber(args.named.value(QStringLiteral("count"))); n.has_value() && *n >= 1.0) {
+                count = static_cast<int>(std::lround(*n));
+            }
+        }
+        style.eventHandlers.insert(QStringLiteral("onTapGesture"), evName);
+        style.eventHandlers.insert(QStringLiteral("onTapCount"), count);
+        return true;
+    }
+    if (norm == QLatin1StringView("onlongpressgesture")
+        || norm == QLatin1StringView("onappear")
+        || norm == QLatin1StringView("ondisappear")
+        || norm == QLatin1StringView("onsubmit")
+        || norm == QLatin1StringView("onhover")
+        || norm == QLatin1StringView("refreshable")
+        || norm == QLatin1StringView("task")) {
+        const QString evName = unquote(args.named.value(QStringLiteral("perform"),
+            args.named.value(QStringLiteral("action"), firstArg()))).trimmed();
+        if (evName.isEmpty()) {
+            addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+                QStringLiteral("Missing event name in %1().").arg(modName));
+            return false;
+        }
+        QString key = modName;
+        if (norm == QLatin1StringView("onlongpressgesture")) key = QStringLiteral("onLongPressGesture");
+        else if (norm == QLatin1StringView("onappear")) key = QStringLiteral("onAppear");
+        else if (norm == QLatin1StringView("ondisappear")) key = QStringLiteral("onDisappear");
+        else if (norm == QLatin1StringView("onsubmit")) key = QStringLiteral("onSubmit");
+        else if (norm == QLatin1StringView("onhover")) key = QStringLiteral("onHover");
+        else if (norm == QLatin1StringView("refreshable")) key = QStringLiteral("refreshable");
+        else if (norm == QLatin1StringView("task")) key = QStringLiteral("task");
+        style.eventHandlers.insert(key, evName);
+        return true;
+    }
+
+    // $binding modifiers (sheet, alert, popover, fullScreenCover)
+    if (norm == QLatin1StringView("sheet")
+        || norm == QLatin1StringView("alert")
+        || norm == QLatin1StringView("popover")
+        || norm == QLatin1StringView("fullscreencover")) {
+        const QString rawBinding = args.named.value(QStringLiteral("ispresented"),
+            args.named.value(QStringLiteral("is_presented"),
+                args.positional.size() >= 2 ? args.positional[1] : firstArg()));
+        const auto attrName = parseDollarBinding(rawBinding);
+        if (!attrName.has_value()) {
+            addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+                QStringLiteral("Expected $binding in %1(isPresented:).").arg(modName));
+            return false;
+        }
+        QVariantMap b;
+        b.insert(QStringLiteral("attributeName"), *attrName);
+        b.insert(QStringLiteral("eventName"), *attrName + QStringLiteral("Changed"));
+        if (!args.positional.isEmpty() && !args.positional.first().startsWith(u'$')) {
+            b.insert(QStringLiteral("title"), unquote(args.positional.first()));
+        }
+        if (args.named.contains(QStringLiteral("actions"))) {
+            b.insert(QStringLiteral("actionsSlot"), unquote(args.named.value(QStringLiteral("actions"))));
+        }
+        if (args.named.contains(QStringLiteral("content"))) {
+            b.insert(QStringLiteral("contentSlot"), unquote(args.named.value(QStringLiteral("content"))));
+        }
+        QString key = norm;
+        if (norm == QLatin1StringView("fullscreencover")) {
+            key = QStringLiteral("fullScreenCover");
+        }
+        style.bindings.insert(key, b);
+        return true;
+    }
+
+    addWarning(diagnostics, nodeId, DiagnosticCodes::kUnknownModifier,
+        QStringLiteral("Unknown Qt Quick style modifier '%1'.").arg(modName));
+    return false;
 }
 
 } // namespace
@@ -411,6 +1359,11 @@ QVariantMap FyreQtStyle::toVariantMap(const QString& resolvedFontFamilyOverride)
         {QStringLiteral("scale"), scale >= 0.0 ? scale : 1.0},
         {QStringLiteral("hasRotation"), hasRotation},
         {QStringLiteral("rotation"), hasRotation ? rotation : 0.0},
+        {QStringLiteral("hasOffset"), hasOffset},
+        {QStringLiteral("offsetX"), offsetX},
+        {QStringLiteral("offsetY"), offsetY},
+        {QStringLiteral("hasZIndex"), hasZIndex},
+        {QStringLiteral("zIndex"), zIndex},
         {QStringLiteral("hasWidth"), width >= 0.0},
         {QStringLiteral("width"), width >= 0.0 ? width : 0.0},
         {QStringLiteral("hasHeight"), height >= 0.0},
@@ -431,13 +1384,192 @@ QVariantMap FyreQtStyle::toVariantMap(const QString& resolvedFontFamilyOverride)
         {QStringLiteral("fontFamily"), effectiveFontFamily},
         {QStringLiteral("fontItalic"), fontItalic.value_or(false)},
         {QStringLiteral("fontMono"), fontMono.value_or(false)},
+        {QStringLiteral("underline"), underline.value_or(false)},
+        {QStringLiteral("strikethrough"), strikethrough.value_or(false)},
+        {QStringLiteral("lineLimit"), lineLimit},
+        {QStringLiteral("hasKerning"), hasKerning},
+        {QStringLiteral("kerning"), kerning},
+        {QStringLiteral("resizable"), resizable.value_or(false)},
+        {QStringLiteral("contentMode"), contentMode},
+        {QStringLiteral("hasFillColor"), !fillColor.isEmpty()},
+        {QStringLiteral("fillColor"), fillColor},
+        {QStringLiteral("hasStroke"), !strokeColor.isEmpty() || strokeWidth >= 0.0},
+        {QStringLiteral("strokeColor"), strokeColor},
+        {QStringLiteral("strokeWidth"), strokeWidth >= 0.0 ? strokeWidth : 0.0},
+        {QStringLiteral("hasStrokeBorder"), !strokeBorderColor.isEmpty() || strokeBorderWidth >= 0.0},
+        {QStringLiteral("strokeBorderColor"), strokeBorderColor},
+        {QStringLiteral("strokeBorderWidth"), strokeBorderWidth >= 0.0 ? strokeBorderWidth : 0.0},
+        {QStringLiteral("hasTrim"), hasTrim},
+        {QStringLiteral("trimFrom"), trimFrom},
+        {QStringLiteral("trimTo"), trimTo},
         {QStringLiteral("clip"), clip.value_or(false)},
         {QStringLiteral("visible"), visible.value_or(true)},
         {QStringLiteral("alignment"), alignment},
         {QStringLiteral("hasSpacing"), spacing >= 0.0},
         {QStringLiteral("spacing"), spacing >= 0.0 ? spacing : -1.0},
         {QStringLiteral("elevation"), elevation >= 0.0 ? elevation : 0.0},
+        {QStringLiteral("events"), eventHandlers},
+        {QStringLiteral("bindings"), bindings},
+        {QStringLiteral("custom"), customProperties},
     };
+}
+
+void FyreQtStyleParser::registerCustomModifier(
+    const QString& name,
+    CustomModifierHandler handler,
+    ModifierContext context) {
+    const QString trimmed = name.trimmed();
+    const QString norm = normalizeModifierName(trimmed);
+    if (norm.isEmpty() || !handler) {
+        return;
+    }
+    auto& st = parserState();
+    QMutexLocker locker(&st.mutex);
+    st.customModifiers.insert(norm, CustomModifierEntry{trimmed, context, std::move(handler)});
+    ++st.generation;
+    st.lruOrder.clear();
+    st.lruIndex.clear();
+}
+
+bool FyreQtStyleParser::unregisterCustomModifier(const QString& name) {
+    const QString norm = normalizeModifierName(name);
+    auto& st = parserState();
+    QMutexLocker locker(&st.mutex);
+    if (st.customModifiers.remove(norm) > 0) {
+        ++st.generation;
+        st.lruOrder.clear();
+        st.lruIndex.clear();
+        return true;
+    }
+    return false;
+}
+
+bool FyreQtStyleParser::hasModifier(QStringView name) {
+    const QString norm = normalizeModifierName(name);
+    if (builtInModifierContexts().contains(norm)) {
+        return true;
+    }
+    auto& st = parserState();
+    QMutexLocker locker(&st.mutex);
+    return st.customModifiers.contains(norm);
+}
+
+QStringList FyreQtStyleParser::registeredModifierNames() {
+    QSet<QString> names = {
+        QStringLiteral("padding"), QStringLiteral("margin"), QStringLiteral("margins"),
+        QStringLiteral("spacing"), QStringLiteral("background"), QStringLiteral("foreground"),
+        QStringLiteral("foregroundStyle"), QStringLiteral("color"), QStringLiteral("cornerRadius"),
+        QStringLiteral("corner-radius"), QStringLiteral("radius"), QStringLiteral("border"),
+        QStringLiteral("borderWidth"), QStringLiteral("borderColor"), QStringLiteral("shadow"),
+        QStringLiteral("elevation"), QStringLiteral("opacity"), QStringLiteral("font"),
+        QStringLiteral("fontSize"), QStringLiteral("fontWeight"), QStringLiteral("fontFamily"),
+        QStringLiteral("fontItalic"), QStringLiteral("fontMono"), QStringLiteral("bold"),
+        QStringLiteral("italic"), QStringLiteral("underline"), QStringLiteral("strikethrough"),
+        QStringLiteral("lineLimit"), QStringLiteral("kerning"), QStringLiteral("width"),
+        QStringLiteral("height"), QStringLiteral("minWidth"), QStringLiteral("maxWidth"),
+        QStringLiteral("minHeight"), QStringLiteral("maxHeight"), QStringLiteral("frame"),
+        QStringLiteral("alignment"), QStringLiteral("fillWidth"), QStringLiteral("fillHeight"),
+        QStringLiteral("clip"), QStringLiteral("clipped"), QStringLiteral("visible"),
+        QStringLiteral("scale"), QStringLiteral("scaleEffect"), QStringLiteral("rotation"),
+        QStringLiteral("rotationEffect"), QStringLiteral("offset"), QStringLiteral("zIndex"),
+        QStringLiteral("resizable"), QStringLiteral("aspectRatio"), QStringLiteral("contentMode"),
+        QStringLiteral("fill"), QStringLiteral("stroke"), QStringLiteral("strokeBorder"),
+        QStringLiteral("trim"), QStringLiteral("onTapGesture"), QStringLiteral("onLongPressGesture"),
+        QStringLiteral("onAppear"), QStringLiteral("onDisappear"), QStringLiteral("onSubmit"),
+        QStringLiteral("onHover"), QStringLiteral("refreshable"), QStringLiteral("task"),
+        QStringLiteral("sheet"), QStringLiteral("alert"), QStringLiteral("popover"),
+        QStringLiteral("fullScreenCover"),
+    };
+    {
+        auto& st = parserState();
+        QMutexLocker locker(&st.mutex);
+        for (auto it = st.customModifiers.cbegin(); it != st.customModifiers.cend(); ++it) {
+            names.insert(it->rawName);
+        }
+    }
+    QStringList out = names.values();
+    out.sort(Qt::CaseSensitive);
+    return out;
+}
+
+bool FyreQtStyleParser::probeModifierSignature(QStringView statement) {
+    QString stmt = statement.trimmed().toString();
+    if (stmt.isEmpty()) {
+        return false;
+    }
+    if (stmt.startsWith(u'.')) {
+        stmt.remove(0, 1);
+        stmt = stmt.trimmed();
+    }
+    if (stmt.endsWith(u';')) {
+        stmt.chop(1);
+        stmt = stmt.trimmed();
+    }
+    if (stmt.compare(QLatin1StringView("reset"), Qt::CaseInsensitive) == 0) {
+        return true;
+    }
+    const qsizetype openParen = stmt.indexOf(u'(');
+    if (openParen <= 0 || !stmt.endsWith(u')')) {
+        // Bare modifier name check
+        return hasModifier(stmt);
+    }
+    const QString modName = stmt.left(openParen).trimmed();
+    const QString norm = normalizeModifierName(modName);
+    if (!hasModifier(modName)) {
+        return false;
+    }
+    const QString argText = stmt.mid(openParen + 1, stmt.size() - openParen - 2).trimmed();
+    const ParsedModifierCall args = parseModifierCall(modName, argText);
+    FyreQtStyle scratch;
+    QVector<Diagnostic> probeDiags;
+    const bool ok = applySingleModifier(modName, norm, args, scratch, std::nullopt, &probeDiags);
+    return ok && probeDiags.isEmpty();
+}
+
+QString FyreQtStyleParser::expandAttrCalls(
+    QStringView input,
+    const QMap<QString, QString>& attributes) {
+    if (!input.contains(QLatin1StringView("attr("), Qt::CaseInsensitive)) {
+        return input.toString();
+    }
+    QString out;
+    out.reserve(input.size());
+    qsizetype i = 0;
+    const qsizetype len = input.size();
+
+    while (i < len) {
+        const bool boundary = (i == 0 || !isIdentChar(input[i - 1]));
+        if (boundary && i + 5 <= len
+            && input.mid(i, 5).compare(QLatin1StringView("attr("), Qt::CaseInsensitive) == 0) {
+            qsizetype close = i + 5;
+            int depth = 1;
+            while (close < len && depth > 0) {
+                if (input[close] == u'(') ++depth;
+                else if (input[close] == u')') --depth;
+                if (depth > 0) ++close;
+            }
+            if (depth == 0) {
+                const QString inner = input.mid(i + 5, close - (i + 5)).trimmed().toString();
+                const QStringList parts = splitTopLevel(inner, u',');
+                QString attrSpec = parts.isEmpty() ? QString{} : parts[0].trimmed();
+                // Strip optional CSS `type(...)` suffix from `attr(name type(*), fallback)`
+                const qsizetype spaceIdx = attrSpec.indexOf(u' ');
+                const QString attrName = (spaceIdx > 0) ? attrSpec.left(spaceIdx).trimmed() : attrSpec;
+                const QString fallback = (parts.size() >= 2) ? parts[1].trimmed() : QString{};
+
+                if (const auto it = attributes.constFind(attrName); it != attributes.cend() && !it.value().isEmpty()) {
+                    out.append(it.value());
+                } else {
+                    out.append(fallback);
+                }
+                i = close + 1;
+                continue;
+            }
+        }
+        out.append(input[i]);
+        ++i;
+    }
+    return out;
 }
 
 QStringList FyreQtStyleParser::parseStatements(QStringView input) {
@@ -487,7 +1619,6 @@ QStringList FyreQtStyleParser::parseStatements(QStringView input) {
             parenDepth = 0;
             flush();
         } else if (ch == u'.' && parenDepth == 0) {
-            // Split chained .modifier(...) calls when followed by an identifier start.
             qsizetype next = i + 1;
             while (next < len && input[next].isSpace()) {
                 ++next;
@@ -509,14 +1640,67 @@ QStringList FyreQtStyleParser::parseStatements(QStringView input) {
 FyreQtStyle FyreQtStyleParser::resolveStyle(
     const QStringList& statements,
     std::optional<NodeId> nodeId,
-    QVector<Diagnostic>* diagnostics) {
-    FyreQtStyle style;
-
-    // Expand any dot-chained or semicolon-grouped statements first.
-    QStringList expanded;
+    QVector<Diagnostic>* diagnostics,
+    ElementModifierCategory elementCategory,
+    const QMap<QString, QString>* elementAttributes) {
+    QStringList processed;
+    processed.reserve(statements.size());
+    qsizetype totalBytes = 0;
     for (const QString& rawStmt : statements) {
+        const QString expandedAttr = (elementAttributes != nullptr && !elementAttributes->isEmpty())
+            ? expandAttrCalls(rawStmt, *elementAttributes)
+            : rawStmt;
+        totalBytes += expandedAttr.toUtf8().size();
+        processed.append(expandedAttr);
+    }
+
+    // Check style byte budget (> 32 KB -> FYRE-MOD-004)
+    if (totalBytes > kMaxStyleInputBytes) {
+        addWarning(diagnostics, nodeId, DiagnosticCodes::kModifierSyntaxOrBudget,
+            QStringLiteral("Style input exceeded 32 KB budget (%1 bytes); style dropped safely.").arg(totalBytes));
+        return FyreQtStyle{};
+    }
+
+    // Build deterministic LRU cache key (generation + elementCategory + joined statements)
+    const QString cacheKeyQ = QString::number(static_cast<int>(elementCategory))
+        + QStringLiteral("|")
+        + processed.join(QChar(0x1F));
+    const std::string cacheKey = cacheKeyQ.toStdString();
+
+    {
+        auto& st = parserState();
+        QMutexLocker locker(&st.mutex);
+        if (const auto it = st.lruIndex.find(cacheKey); it != st.lruIndex.end()) {
+            ++st.cacheHits;
+            st.lruOrder.splice(st.lruOrder.begin(), st.lruOrder, it->second);
+            const CachedStyleValue& cached = it->second->second;
+            if (diagnostics != nullptr) {
+                for (Diagnostic d : cached.diagnostics) {
+                    d.nodeId = nodeId;
+                    diagnostics->append(std::move(d));
+                }
+            }
+            return cached.style;
+        }
+        ++st.cacheMisses;
+    }
+
+    FyreQtStyle style;
+    QVector<Diagnostic> localDiags;
+
+    QStringList expanded;
+    for (const QString& rawStmt : processed) {
         expanded.append(parseStatements(rawStmt));
     }
+
+    if (expanded.size() > kMaxModifiersPerNode) {
+        addWarning(&localDiags, nodeId, DiagnosticCodes::kModifierSyntaxOrBudget,
+            QStringLiteral("Modifier count (%1) exceeded 128-modifier cap; truncating excess modifiers.")
+                .arg(expanded.size()));
+        expanded.resize(kMaxModifiersPerNode);
+    }
+
+    bool sawGenericViewModifier = false;
 
     for (const QString& raw : expanded) {
         QString stmt = raw.trimmed();
@@ -535,6 +1719,7 @@ FyreQtStyle FyreQtStyleParser::resolveStyle(
         if (stmt.compare(QLatin1StringView("reset"), Qt::CaseInsensitive) == 0
             || stmt.compare(QLatin1StringView("reset()"), Qt::CaseInsensitive) == 0) {
             style = FyreQtStyle{};
+            sawGenericViewModifier = false;
             continue;
         }
 
@@ -544,304 +1729,118 @@ FyreQtStyle FyreQtStyleParser::resolveStyle(
         const qsizetype openParen = stmt.indexOf(u'(');
         if (openParen > 0) {
             if (!stmt.endsWith(u')')) {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_SYNTAX_ERROR"),
+                addWarning(&localDiags, nodeId, DiagnosticCodes::kModifierSyntaxOrBudget,
                     QStringLiteral("Malformed modifier statement '%1' (missing closing parenthesis).").arg(stmt));
                 continue;
             }
             modName = stmt.left(openParen).trimmed();
             argText = stmt.mid(openParen + 1, stmt.size() - openParen - 2).trimmed();
         } else {
-            // Graceful support for `key: value` syntax if emitted.
             const qsizetype colon = stmt.indexOf(u':');
             if (colon > 0) {
                 modName = stmt.left(colon).trimmed();
                 argText = stmt.mid(colon + 1).trimmed();
             } else {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_SYNTAX_ERROR"),
+                addWarning(&localDiags, nodeId, DiagnosticCodes::kModifierSyntaxOrBudget,
                     QStringLiteral("Malformed modifier statement '%1'.").arg(stmt));
                 continue;
             }
         }
 
         const QString norm = normalizeModifierName(modName);
-        const ParsedArgs args = parseModifierArgs(argText);
 
-        auto firstArg = [&]() -> QString {
-            if (!args.positional.isEmpty()) {
-                return args.positional.first();
-            }
-            if (!args.named.isEmpty()) {
-                return args.named.cbegin().value();
-            }
-            return argText;
-        };
+        // Determine modifier context for VSS §11 partitioning
+        ModifierContext modCtx = ModifierContext::View;
+        bool knownContext = false;
+        if (const auto custom = lookupCustomModifier(norm); custom.has_value()) {
+            modCtx = custom->context;
+            knownContext = true;
+        } else if (const auto it = builtInModifierContexts().constFind(norm); it != builtInModifierContexts().cend()) {
+            modCtx = it.value();
+            knownContext = true;
+        }
 
-        if (norm == QLatin1StringView("color") || norm == QLatin1StringView("foreground")) {
-            if (const auto c = parseColor(firstArg()); c.has_value()) {
-                style.color = *c;
-            } else {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                    QStringLiteral("Invalid color value '%1' in %2().").arg(firstArg(), modName));
-            }
-        } else if (norm == QLatin1StringView("background")) {
-            if (const auto c = parseColor(firstArg()); c.has_value()) {
-                style.background = *c;
-            } else {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                    QStringLiteral("Invalid background color '%1'.").arg(firstArg()));
-            }
-        } else if (norm == QLatin1StringView("border")) {
-            bool any = false;
-            if (args.named.contains(QStringLiteral("width"))) {
-                if (const auto w = parseNumber(args.named.value(QStringLiteral("width"))); w.has_value() && *w >= 0.0) {
-                    style.borderWidth = *w;
-                    any = true;
-                } else {
-                    addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                        QStringLiteral("Invalid border width '%1'.").arg(args.named.value(QStringLiteral("width"))));
+        if (knownContext && elementCategory != ElementModifierCategory::Generic) {
+            if (isContextSpecificForElement(modCtx, elementCategory)) {
+                if (sawGenericViewModifier) {
+                    addWarning(&localDiags, nodeId, DiagnosticCodes::kModifierContextOrder,
+                        QStringLiteral("Context-specific modifier '%1()' appeared after generic view modifier (VSS §11).")
+                            .arg(modName));
                 }
+            } else if (modCtx == ModifierContext::View
+                && !(elementCategory == ElementModifierCategory::Text && preservesTextContext(norm))) {
+                sawGenericViewModifier = true;
             }
-            if (args.named.contains(QStringLiteral("color"))) {
-                if (const auto c = parseColor(args.named.value(QStringLiteral("color"))); c.has_value()) {
-                    style.borderColor = *c;
-                    any = true;
-                } else {
-                    addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                        QStringLiteral("Invalid border color '%1'.").arg(args.named.value(QStringLiteral("color"))));
-                }
-            }
-            for (const QString& pos : args.positional) {
-                if (const auto w = parseNumber(pos); w.has_value() && *w >= 0.0) {
-                    style.borderWidth = *w;
-                    any = true;
-                } else if (const auto c = parseColor(pos); c.has_value()) {
-                    style.borderColor = *c;
-                    any = true;
-                } else {
-                    addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                        QStringLiteral("Invalid border argument '%1'.").arg(pos));
-                }
-            }
-            if (any && style.borderWidth < 0.0) {
-                style.borderWidth = 1.0;
-            }
-            if (!any) {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                    QStringLiteral("Empty border() modifier."));
-            }
-        } else if (norm == QLatin1StringView("borderwidth")) {
-            if (const auto w = parseNumber(firstArg()); w.has_value() && *w >= 0.0) {
-                style.borderWidth = *w;
-            } else {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                    QStringLiteral("Invalid borderWidth '%1'.").arg(firstArg()));
-            }
-        } else if (norm == QLatin1StringView("bordercolor")) {
-            if (const auto c = parseColor(firstArg()); c.has_value()) {
-                style.borderColor = *c;
-            } else {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                    QStringLiteral("Invalid borderColor '%1'.").arg(firstArg()));
-            }
-        } else if (norm == QLatin1StringView("radius") || norm == QLatin1StringView("cornerradius")) {
-            if (const auto r = parseNumber(firstArg()); r.has_value() && *r >= 0.0) {
-                style.radius = *r;
-            } else {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                    QStringLiteral("Invalid radius '%1'.").arg(firstArg()));
-            }
-        } else if (norm == QLatin1StringView("padding")) {
-            applyEdgeInsets(args, style.padTop, style.padRight, style.padBottom, style.padLeft,
-                modName, nodeId, diagnostics);
-        } else if (norm == QLatin1StringView("margins") || norm == QLatin1StringView("margin")) {
-            applyEdgeInsets(args, style.marginTop, style.marginRight, style.marginBottom, style.marginLeft,
-                modName, nodeId, diagnostics);
-        } else if (norm == QLatin1StringView("opacity")) {
-            if (const auto o = parseNumber(firstArg()); o.has_value() && *o >= 0.0 && *o <= 1.0) {
-                style.opacity = *o;
-            } else {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                    QStringLiteral("Invalid opacity '%1' (expected 0.0..1.0).").arg(firstArg()));
-            }
-        } else if (norm == QLatin1StringView("scale")) {
-            if (const auto s = parseNumber(firstArg()); s.has_value() && *s >= 0.0) {
-                style.scale = *s;
-            } else {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                    QStringLiteral("Invalid scale '%1'.").arg(firstArg()));
-            }
-        } else if (norm == QLatin1StringView("rotation")) {
-            if (const auto r = parseNumber(firstArg()); r.has_value()) {
-                style.rotation = *r;
-                style.hasRotation = true;
-            } else {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                    QStringLiteral("Invalid rotation '%1'.").arg(firstArg()));
-            }
-        } else if (norm == QLatin1StringView("width")) {
-            if (const auto w = parseNumber(firstArg()); w.has_value() && *w >= 0.0) {
-                style.width = *w;
-            } else {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                    QStringLiteral("Invalid width '%1'.").arg(firstArg()));
-            }
-        } else if (norm == QLatin1StringView("height")) {
-            if (const auto h = parseNumber(firstArg()); h.has_value() && *h >= 0.0) {
-                style.height = *h;
-            } else {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                    QStringLiteral("Invalid height '%1'.").arg(firstArg()));
-            }
-        } else if (norm == QLatin1StringView("minwidth")) {
-            if (const auto w = parseNumber(firstArg()); w.has_value() && *w >= 0.0) {
-                style.minWidth = *w;
-            } else {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                    QStringLiteral("Invalid minWidth '%1'.").arg(firstArg()));
-            }
-        } else if (norm == QLatin1StringView("minheight")) {
-            if (const auto h = parseNumber(firstArg()); h.has_value() && *h >= 0.0) {
-                style.minHeight = *h;
-            } else {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                    QStringLiteral("Invalid minHeight '%1'.").arg(firstArg()));
-            }
-        } else if (norm == QLatin1StringView("maxwidth")) {
-            if (const auto w = parseNumber(firstArg()); w.has_value() && *w >= 0.0) {
-                style.maxWidth = *w;
-            } else {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                    QStringLiteral("Invalid maxWidth '%1'.").arg(firstArg()));
-            }
-        } else if (norm == QLatin1StringView("maxheight")) {
-            if (const auto h = parseNumber(firstArg()); h.has_value() && *h >= 0.0) {
-                style.maxHeight = *h;
-            } else {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                    QStringLiteral("Invalid maxHeight '%1'.").arg(firstArg()));
-            }
-        } else if (norm == QLatin1StringView("fillwidth")) {
-            if (argText.isEmpty()) {
-                style.fillWidth = true;
-            } else if (const auto b = parseBool(firstArg()); b.has_value()) {
-                style.fillWidth = *b;
-            } else {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                    QStringLiteral("Invalid boolean '%1' in fillWidth().").arg(firstArg()));
-            }
-        } else if (norm == QLatin1StringView("fillheight")) {
-            if (argText.isEmpty()) {
-                style.fillHeight = true;
-            } else if (const auto b = parseBool(firstArg()); b.has_value()) {
-                style.fillHeight = *b;
-            } else {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                    QStringLiteral("Invalid boolean '%1' in fillHeight().").arg(firstArg()));
-            }
-        } else if (norm == QLatin1StringView("fontsize")) {
-            if (const auto sz = parseNumber(firstArg()); sz.has_value() && *sz > 0.0) {
-                style.fontSize = *sz;
-            } else {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                    QStringLiteral("Invalid fontSize '%1'.").arg(firstArg()));
-            }
-        } else if (norm == QLatin1StringView("fontweight")) {
-            if (const auto w = parseFontWeight(firstArg()); w.has_value()) {
-                style.fontWeight = *w;
-            } else {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                    QStringLiteral("Invalid fontWeight '%1'.").arg(firstArg()));
-            }
-        } else if (norm == QLatin1StringView("fontfamily")) {
-            const QString fam = unquote(firstArg()).trimmed();
-            if (!fam.isEmpty()) {
-                style.fontFamily = fam;
-            } else {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                    QStringLiteral("Empty fontFamily()."));
-            }
-        } else if (norm == QLatin1StringView("fontitalic")) {
-            if (argText.isEmpty()) {
-                style.fontItalic = true;
-            } else if (const auto b = parseBool(firstArg()); b.has_value()) {
-                style.fontItalic = *b;
-            } else {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                    QStringLiteral("Invalid boolean '%1' in fontItalic().").arg(firstArg()));
-            }
-        } else if (norm == QLatin1StringView("fontmono")) {
-            if (argText.isEmpty()) {
-                style.fontMono = true;
-            } else if (const auto b = parseBool(firstArg()); b.has_value()) {
-                style.fontMono = *b;
-            } else {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                    QStringLiteral("Invalid boolean '%1' in fontMono().").arg(firstArg()));
-            }
-        } else if (norm == QLatin1StringView("clip")) {
-            if (argText.isEmpty()) {
-                style.clip = true;
-            } else if (const auto b = parseBool(firstArg()); b.has_value()) {
-                style.clip = *b;
-            } else {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                    QStringLiteral("Invalid boolean '%1' in clip().").arg(firstArg()));
-            }
-        } else if (norm == QLatin1StringView("visible")) {
-            if (const auto b = parseBool(firstArg()); b.has_value()) {
-                style.visible = *b;
-            } else {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                    QStringLiteral("Invalid boolean '%1' in visible().").arg(firstArg()));
-            }
-        } else if (norm == QLatin1StringView("alignment")) {
-            const QString align = unquote(firstArg()).trimmed().toLower();
-            if (align == QLatin1StringView("center")
-                || align == QLatin1StringView("left")
-                || align == QLatin1StringView("leading")
-                || align == QLatin1StringView("right")
-                || align == QLatin1StringView("trailing")
-                || align == QLatin1StringView("top")
-                || align == QLatin1StringView("bottom")) {
-                if (align == QLatin1StringView("leading")) {
-                    style.alignment = QStringLiteral("left");
-                } else if (align == QLatin1StringView("trailing")) {
-                    style.alignment = QStringLiteral("right");
-                } else {
-                    style.alignment = align;
-                }
-            } else {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                    QStringLiteral("Unknown alignment '%1'.").arg(firstArg()));
-            }
-        } else if (norm == QLatin1StringView("spacing")) {
-            if (const auto sp = parseNumber(firstArg()); sp.has_value() && *sp >= 0.0) {
-                style.spacing = *sp;
-            } else {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                    QStringLiteral("Invalid spacing '%1'.").arg(firstArg()));
-            }
-        } else if (norm == QLatin1StringView("elevation") || norm == QLatin1StringView("shadow")) {
-            if (const auto el = parseNumber(firstArg()); el.has_value() && *el >= 0.0) {
-                style.elevation = *el;
-            } else {
-                addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_INVALID_VALUE"),
-                    QStringLiteral("Invalid elevation '%1'.").arg(firstArg()));
-            }
+        }
+
+        const ParsedModifierCall args = parseModifierCall(modName, argText);
+        (void)applySingleModifier(modName, norm, args, style, nodeId, &localDiags);
+    }
+
+    // Store in 512-entry LRU cache
+    {
+        auto& st = parserState();
+        QMutexLocker locker(&st.mutex);
+        if (const auto existing = st.lruIndex.find(cacheKey); existing != st.lruIndex.end()) {
+            existing->second->second = CachedStyleValue{style, localDiags};
+            st.lruOrder.splice(st.lruOrder.begin(), st.lruOrder, existing->second);
         } else {
-            addWarning(diagnostics, nodeId, QStringLiteral("QT_STYLE_UNKNOWN_MODIFIER"),
-                QStringLiteral("Unknown Qt Quick style modifier '%1'.").arg(modName));
+            if (st.lruOrder.size() >= kMaxCacheEntries) {
+                const auto& oldest = st.lruOrder.back();
+                st.lruIndex.erase(oldest.first);
+                st.lruOrder.pop_back();
+            }
+            st.lruOrder.emplace_front(cacheKey, CachedStyleValue{style, localDiags});
+            st.lruIndex.emplace(cacheKey, st.lruOrder.begin());
         }
     }
 
+    if (diagnostics != nullptr) {
+        diagnostics->append(localDiags);
+    }
     return style;
 }
 
 FyreQtStyle FyreQtStyleParser::resolveStyleString(
     QStringView input,
     std::optional<NodeId> nodeId,
-    QVector<Diagnostic>* diagnostics) {
-    return resolveStyle(parseStatements(input), nodeId, diagnostics);
+    QVector<Diagnostic>* diagnostics,
+    ElementModifierCategory elementCategory,
+    const QMap<QString, QString>* elementAttributes) {
+    return resolveStyle({input.toString()}, nodeId, diagnostics, elementCategory, elementAttributes);
+}
+
+quint64 FyreQtStyleParser::cacheHits() {
+    auto& st = parserState();
+    QMutexLocker locker(&st.mutex);
+    return st.cacheHits;
+}
+
+quint64 FyreQtStyleParser::cacheMisses() {
+    auto& st = parserState();
+    QMutexLocker locker(&st.mutex);
+    return st.cacheMisses;
+}
+
+std::size_t FyreQtStyleParser::cacheSize() {
+    auto& st = parserState();
+    QMutexLocker locker(&st.mutex);
+    return st.lruOrder.size();
+}
+
+quint64 FyreQtStyleParser::cacheGeneration() {
+    auto& st = parserState();
+    QMutexLocker locker(&st.mutex);
+    return st.generation;
+}
+
+void FyreQtStyleParser::clearCache() {
+    auto& st = parserState();
+    QMutexLocker locker(&st.mutex);
+    st.lruOrder.clear();
+    st.lruIndex.clear();
+    st.cacheHits = 0;
+    st.cacheMisses = 0;
 }
 
 } // namespace fyre::qt

@@ -2,7 +2,12 @@
 
 #include "fyre/bridge/bridge.h"
 
+#include <QDir>
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QSignalSpy>
+#include <QTemporaryDir>
 
 using namespace fyre::bridge;
 
@@ -46,6 +51,16 @@ private slots:
     void testMockHostFocusHoverActiveIncrementalRestyle();
     void testMockHostSyncClientProfileMediaReeval();
     void testMockHostDialogBridgeAndInputEvents();
+
+    // Phase 3 v0.2.0 bridge & parity tests
+    void testExtendedAcceptHeaderParametersRoundTrip();
+    void testDialectManifestWireQueryAndJsonWithPascalLink();
+    void testDevToolsStartStopAndQueryInfo();
+    void testCapabilityAndNativeFunctionHooks();
+    void testProgrammaticMockHostFullLifecycleAndAllRenderOps();
+    void testGeometrySnapshotLiveBoundsHitTestAndScroll();
+    void testTier2DiskLifecycleStorePersistenceCapAndLruEviction();
+    void testVssRealSignatureSupportsProbeAndSupportedElements();
 };
 
 void FyreBridgeTests::testVmlFullDocumentAndHeadMetadata() {
@@ -1293,6 +1308,310 @@ void FyreBridgeTests::testMockHostDialogBridgeAndInputEvents() {
 
     // Duplicate response for already-resolved dialog returns false
     QVERIFY(!host.respondDialog(response));
+}
+
+void FyreBridgeTests::testExtendedAcceptHeaderParametersRoundTrip() {
+    ClientProfile p = ClientProfile::omarchyDefault();
+    p.input = QStringLiteral("mouse");
+    p.orientation = QStringLiteral("landscape");
+    p.contrast = QStringLiteral("high");
+    p.dir = QStringLiteral("rtl");
+    p.tz = QStringLiteral("America/New_York");
+    p.calendar = QStringLiteral("gregory");
+    p.measure = QStringLiteral("us");
+    p.hourCycle = QStringLiteral("h12");
+
+    const QString header = p.acceptHeader();
+    QVERIFY(header.contains(QStringLiteral("text/qt+vml")));
+    QVERIFY(header.contains(QStringLiteral("input=mouse")));
+    QVERIFY(header.contains(QStringLiteral("orientation=landscape")));
+    QVERIFY(header.contains(QStringLiteral("contrast=high")));
+    QVERIFY(header.contains(QStringLiteral("dir=rtl")));
+    QVERIFY(header.contains(QStringLiteral("tz=\"America/New_York\""))
+            || header.contains(QStringLiteral("tz=America/New_York")));
+    QVERIFY(header.contains(QStringLiteral("calendar=gregory")));
+    QVERIFY(header.contains(QStringLiteral("measure=us")));
+    QVERIFY(header.contains(QStringLiteral("hour-cycle=h12")));
+
+    const auto parsed = ClientProfile::parseAcceptHeader(header);
+    QVERIFY(parsed.has_value());
+    QCOMPARE(parsed->input, QStringLiteral("mouse"));
+    QCOMPARE(parsed->orientation, QStringLiteral("landscape"));
+    QCOMPARE(parsed->contrast, QStringLiteral("high"));
+    QCOMPARE(parsed->dir, QStringLiteral("rtl"));
+    QCOMPARE(parsed->tz, QStringLiteral("America/New_York"));
+    QCOMPARE(parsed->calendar, QStringLiteral("gregory"));
+    QCOMPARE(parsed->measure, QStringLiteral("us"));
+    QCOMPARE(parsed->hourCycle, QStringLiteral("h12"));
+}
+
+void FyreBridgeTests::testDialectManifestWireQueryAndJsonWithPascalLink() {
+    LocalVmlMockHost host(ClientProfile::omarchyDefault());
+    QVERIFY(host.start());
+
+    DialectManifest manifest;
+    manifest.dialect = QStringLiteral("qt");
+    manifest.contentType = QStringLiteral("text/qt+vml");
+    manifest.vssMediaType = QStringLiteral("text/qt+vss");
+
+    ElementDefinitionSpec linkSpec;
+    linkSpec.tagName = QStringLiteral("Link"); // PascalCase Link must be accepted (crane-mock 1179c88)!
+    linkSpec.observedAttributes = {QStringLiteral("href"), QStringLiteral("text")};
+    linkSpec.defaultAriaRole = QStringLiteral("link");
+    linkSpec.dispatchedEvents = {QStringLiteral("click")};
+    manifest.elements.append(linkSpec);
+
+    ElementDefinitionSpec sliderSpec;
+    sliderSpec.tagName = QStringLiteral("Slider");
+    sliderSpec.observedAttributes = {QStringLiteral("value"), QStringLiteral("min"), QStringLiteral("max")};
+    sliderSpec.formAssociated = true;
+    sliderSpec.controlStateSchema = ControlStateSchema::Numeric;
+    sliderSpec.defaultAriaRole = QStringLiteral("slider");
+    manifest.elements.append(sliderSpec);
+
+    manifest.modifiers = {QStringLiteral("padding"), QStringLiteral("background"), QStringLiteral("fill")};
+    manifest.nativeFunctions = {QStringLiteral("qt.ping")};
+    manifest.capabilityIds = {QStringLiteral("fyre.clipboard"), QStringLiteral("fyre.share")};
+
+    QVERIFY(host.registerDialectManifest(manifest));
+
+    const auto queried = host.queryDialectManifest();
+    QVERIFY(queried.has_value());
+    QCOMPARE(queried->dialect, QStringLiteral("qt"));
+    QCOMPARE(queried->contentType, QStringLiteral("text/qt+vml"));
+    QCOMPARE(queried->vssMediaType, QStringLiteral("text/qt+vss"));
+    QCOMPARE(queried->elements.size(), 2);
+    QCOMPARE(queried->elements[0].tagName, QStringLiteral("Link"));
+    QCOMPARE(queried->elements[1].controlStateSchema, ControlStateSchema::Numeric);
+    QVERIFY(queried->capabilityIds.contains(QStringLiteral("fyre.clipboard")));
+
+    const QString json = host.dialectManifestToJson(*queried);
+    QVERIFY(!json.isEmpty());
+    const QJsonDocument doc = QJsonDocument::fromJson(json.toUtf8());
+    QVERIFY(doc.isObject());
+    QCOMPARE(doc.object().value(QStringLiteral("dialect")).toString(), QStringLiteral("qt"));
+}
+
+void FyreBridgeTests::testDevToolsStartStopAndQueryInfo() {
+    LocalVmlMockHost host(ClientProfile::omarchyDefault());
+    QVERIFY(host.start());
+
+    DevToolsOptions opts;
+    opts.enabled = true;
+    opts.host = QStringLiteral("127.0.0.1");
+    opts.port = 9229;
+    opts.enableMcp = true;
+    opts.mcpPort = 9230;
+
+    const auto started = host.startDevTools(opts);
+    QVERIFY(started.has_value());
+    QVERIFY(started->active);
+    QCOMPARE(started->port, static_cast<quint16>(9229));
+    QVERIFY(!started->inspectorUrl.isEmpty());
+
+    const auto queried = host.queryDevToolsInfo();
+    QVERIFY(queried.has_value());
+    QVERIFY(queried->active);
+    QCOMPARE(queried->port, static_cast<quint16>(9229));
+
+    host.stopDevTools();
+    const auto afterStop = host.queryDevToolsInfo();
+    QVERIFY(!afterStop.has_value() || !afterStop->active);
+}
+
+void FyreBridgeTests::testCapabilityAndNativeFunctionHooks() {
+    LocalVmlMockHost host(ClientProfile::omarchyDefault());
+    QVERIFY(host.start());
+
+    host.registerCapabilityId(QStringLiteral("fyre.testCap"));
+    QVERIFY(host.registeredCapabilityIds().contains(QStringLiteral("fyre.testCap")));
+
+    host.setCapabilityHook([](const QString& capId, const QString& method, const QString& payload) {
+        return QStringLiteral("{\"ok\":true,\"cap\":\"%1\",\"method\":\"%2\",\"echo\":%3}")
+            .arg(capId, method, payload.isEmpty() ? QStringLiteral("{}") : payload);
+    });
+
+    const auto capRes = host.invokeCapability(
+        QStringLiteral("fyre.testCap"),
+        QStringLiteral("ping"),
+        QStringLiteral("{\"v\":7}"));
+    QVERIFY(capRes.has_value());
+    QVERIFY(capRes->contains(QStringLiteral("\"cap\":\"fyre.testCap\"")));
+    QVERIFY(capRes->contains(QStringLiteral("\"v\":7")));
+
+    host.setNativeFunctionHook([](TabId tab, NodeId node, const QString& fn, const QString& arg) {
+        return QStringLiteral("{\"tab\":%1,\"node\":%2,\"fn\":\"%3\",\"arg\":%4}")
+            .arg(tab)
+            .arg(node)
+            .arg(fn, arg.isEmpty() ? QStringLiteral("null") : arg);
+    });
+
+    const TabId tab = host.createTab();
+    const auto fnRes = host.invokeNativeFunction(tab, 42, QStringLiteral("qt.measure"), QStringLiteral("{\"unit\":\"px\"}"));
+    QVERIFY(fnRes.has_value());
+    QVERIFY(fnRes->contains(QStringLiteral("\"node\":42")));
+    QVERIFY(fnRes->contains(QStringLiteral("\"fn\":\"qt.measure\"")));
+}
+
+void FyreBridgeTests::testProgrammaticMockHostFullLifecycleAndAllRenderOps() {
+    ProgrammaticMockHost host(ClientProfile::omarchyDefault());
+    QVERIFY(host.start());
+    QVERIFY(host.isStarted());
+    QVERIFY(!host.isShutdown());
+
+    const TabId tab = host.createTab(QStringLiteral("/home"));
+    QVERIFY(host.hasTab(tab));
+
+    QVector<RenderCommit> commits;
+    host.addCommitListener([&](const RenderCommit& c) { commits.append(c); });
+
+    SubtreeNode root;
+    root.id = 1;
+    root.kind = NodeKind::Element;
+    root.tag = QStringLiteral("ColumnLayout");
+
+    SubtreeNode input;
+    input.id = 2;
+    input.kind = NodeKind::Element;
+    input.tag = QStringLiteral("TextField");
+    root.children.append(input);
+
+    const auto c1 = host.emitOps(tab, {
+        RenderOp::replaceRoot(root),
+        RenderOp::setControlState(2, ControlState::fromText(QStringLiteral("initial"))),
+        RenderOp::setFocus(2),
+        RenderOp::setInteractionStates(2, InteractionStateBits::kHover | InteractionStateBits::kFocus),
+        RenderOp::scrollTo(1, 0.0, 120.0, true),
+        RenderOp::scrollIntoView(2, ScrollAnchor::Center, false),
+        RenderOp::setResolvedStyles(2, QStringList{QStringLiteral("padding(8)")}),
+    });
+    QVERIFY(c1.has_value());
+    QCOMPARE(c1->ops.size(), 7);
+
+    // Multi-step goHistory(delta)
+    QVERIFY(host.navigate(tab, QStringLiteral("/step1")));
+    QVERIFY(host.navigate(tab, QStringLiteral("/step2")));
+    QCOMPARE(host.currentPath(tab), QStringLiteral("/step2"));
+    QVERIFY(host.goHistory(tab, -2));
+    QCOMPARE(host.currentPath(tab), QStringLiteral("/home"));
+    QVERIFY(host.goHistory(tab, 2));
+    QCOMPARE(host.currentPath(tab), QStringLiteral("/step2"));
+    QVERIFY(!host.goHistory(tab, 5));
+
+    // Request resync
+    QVERIFY(host.requestResync(tab));
+    QVERIFY(host.resyncRequestCount() >= 1);
+
+    host.shutdown();
+    QVERIFY(host.isShutdown());
+}
+
+void FyreBridgeTests::testGeometrySnapshotLiveBoundsHitTestAndScroll() {
+    GeometrySnapshot geom;
+    geom.updateViewport(ViewportMetrics{1280.0, 720.0, 2.0, 120.0});
+    QCOMPARE(geom.viewport().width, 1280.0);
+    QCOMPARE(geom.viewport().scaleFactor, 2.0);
+
+    geom.updateNode(10, Rect{10.0, 10.0, 200.0, 100.0}, true, 1, std::nullopt, QStringLiteral("Background"));
+    geom.updateNode(11, Rect{40.0, 30.0, 80.0, 40.0}, true, 5, std::nullopt, QStringLiteral("Top Button"));
+    geom.updateScroll(10, ScrollMetrics{0.0, 45.0, 200.0, 600.0, 200.0, 100.0});
+
+    QCOMPARE(geom.trackedCount(), static_cast<std::size_t>(2));
+    QVERIFY(geom.isRendered(11));
+    QCOMPARE(geom.hitTest(50.0, 40.0), std::optional<NodeId>(11)); // higher z-order wins
+    QCOMPARE(geom.hitTest(15.0, 15.0), std::optional<NodeId>(10));
+    QCOMPARE(geom.renderedText(11), std::optional<QString>(QStringLiteral("Top Button")));
+    const auto sm = geom.scrollMetrics(10);
+    QVERIFY(sm.has_value());
+    QCOMPARE(sm->offsetY, 45.0);
+
+    geom.removeNode(11);
+    QCOMPARE(geom.hitTest(50.0, 40.0), std::optional<NodeId>(10));
+    geom.reset();
+    QCOMPARE(geom.trackedCount(), static_cast<std::size_t>(0));
+}
+
+void FyreBridgeTests::testTier2DiskLifecycleStorePersistenceCapAndLruEviction() {
+    QTemporaryDir tmpDir;
+    QVERIFY(tmpDir.isValid());
+
+    {
+        LifecycleTemplateStore store1;
+        store1.enableDiskPersistence(QStringLiteral("https://alpha.example.com"), tmpDir.path());
+
+        LifecycleTemplate tmpl;
+        tmpl.kind = LifecycleTemplateKind::Disconnected;
+        tmpl.presentation = LifecyclePresentation::Overlay;
+        tmpl.vmlMarkup = QStringLiteral("<ColumnLayout><Text>Persisted Disk Offline</Text></ColumnLayout>");
+        store1.setLiveTemplates({tmpl});
+        store1.persistLiveTemplates();
+        QVERIFY(store1.flushToDisk());
+    }
+
+    // Reload in a fresh store instance from disk (Tier 2 PersistedHead!)
+    {
+        LifecycleTemplateStore store2;
+        store2.enableDiskPersistence(QStringLiteral("https://alpha.example.com"), tmpDir.path());
+        const LifecycleTemplate resolved = store2.resolve(LifecycleTemplateKind::Disconnected);
+        QCOMPARE(resolved.sourceTier, LifecycleTemplateTier::PersistedHead);
+        QVERIFY(resolved.vmlMarkup.contains(QStringLiteral("Persisted Disk Offline")));
+    }
+
+    // Verify 128 KB per-origin budget cap rejects oversized payloads safely
+    {
+        LifecycleTemplateStore storeBig;
+        storeBig.enableDiskPersistence(QStringLiteral("https://big.example.com"), tmpDir.path());
+        LifecycleTemplate huge;
+        huge.kind = LifecycleTemplateKind::Error;
+        huge.vmlMarkup = QStringLiteral("<Text>") + QString(140 * 1024, u'X') + QStringLiteral("</Text>");
+        storeBig.setLiveTemplates({huge});
+        storeBig.persistLiveTemplates();
+        QVERIFY(!storeBig.flushToDisk());
+    }
+
+    // Verify 32-origin LRU eviction
+    {
+        LifecycleTemplateStore lruStore;
+        for (int i = 0; i < 36; ++i) {
+            const QString origin = QStringLiteral("https://origin-%1.example.com").arg(i);
+            lruStore.enableDiskPersistence(origin, tmpDir.path());
+            LifecycleTemplate t;
+            t.kind = LifecycleTemplateKind::Launch;
+            t.vmlMarkup = QStringLiteral("<Text>Origin %1</Text>").arg(i);
+            lruStore.setLiveTemplates({t});
+            lruStore.persistLiveTemplates();
+            QVERIFY(lruStore.flushToDisk());
+        }
+        const QStringList jsonFiles = QDir(tmpDir.path()).entryList({QStringLiteral("*.json")}, QDir::Files);
+        QVERIFY2(jsonFiles.size() <= LifecycleTemplateStore::kMaxCachedOrigins,
+                 qPrintable(QStringLiteral("Expected <= 32 origin cache files, got %1").arg(jsonFiles.size())));
+    }
+}
+
+void FyreBridgeTests::testVssRealSignatureSupportsProbeAndSupportedElements() {
+    DialectCapabilities caps = DialectCapabilities::qtDefault();
+    caps.registerElement(QStringLiteral("CustomMeter"));
+    QVERIFY(caps.hasElement(u"CustomMeter"));
+    QVERIFY(!caps.hasElement(u"NonExistentElement"));
+    QVERIFY(caps.supportedElements().contains(QStringLiteral("CustomMeter")));
+
+    caps.setSignatureProbe([](QStringView stmt) {
+        const QString s = stmt.trimmed().toString();
+        if (s.startsWith(QLatin1StringView("padding(")) && s.endsWith(u')')) {
+            const QString inner = s.mid(8, s.size() - 9).trimmed();
+            bool ok = false;
+            const double val = inner.toDouble(&ok);
+            return inner.isEmpty() || (ok && val >= 0.0);
+        }
+        return false;
+    });
+
+    QVERIFY(caps.probeSignature(u"padding(12)"));
+    QVERIFY(!caps.probeSignature(u"padding(-5)"));
+    QVERIFY(caps.evaluateSupports(u"(padding(12))"));
+    QVERIFY(!caps.evaluateSupports(u"(padding(-5))"));
+    QVERIFY(caps.evaluateSupports(u"modifier(padding(12))"));
+    QVERIFY(!caps.evaluateSupports(u"modifier(padding(-5))"));
 }
 
 QTEST_MAIN(FyreBridgeTests)

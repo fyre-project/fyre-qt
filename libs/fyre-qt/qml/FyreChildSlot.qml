@@ -9,6 +9,7 @@ Loader {
     property var nodeId: 0
     property var staticNodeData: null
     property string parentOrientation: "vertical"
+    property bool isFrozenSnapshot: false
 
     visible: item ? item.nodeVisible : true
 
@@ -30,5 +31,6 @@ Loader {
         item.nodeId = Qt.binding(function() { return slot.nodeId })
         item.staticNodeData = Qt.binding(function() { return slot.staticNodeData })
         item.parentOrientation = Qt.binding(function() { return slot.parentOrientation })
+        item.isFrozenSnapshot = Qt.binding(function() { return slot.isFrozenSnapshot })
     }
 }

@@ -1,5 +1,7 @@
 #include "crane_wire_codec.h"
 
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QSet>
 
 #include <bit>
@@ -433,6 +435,65 @@ void WireEncoder::writeVssResolveRequest(const WireVssResolveRequest& req) {
     }
 
     writeDialectCapabilities(req.capabilities);
+}
+
+void WireEncoder::writeCssEnv(const WireCssEnv& env) {
+    writeF64(env.safeAreaTop);
+    writeF64(env.safeAreaBottom);
+    writeF64(env.safeAreaLeading);
+    writeF64(env.safeAreaTrailing);
+    writeF64(env.keyboardInsetBottom);
+    writeF64(env.preferredTextScale);
+}
+
+void WireEncoder::writeReachabilityState(const WireReachabilityState& state) {
+    writeBool(state.isConnected);
+    writeBool(state.isExpensive);
+    writeBool(state.isConstrained);
+    writeStr(state.interfaceKind);
+}
+
+void WireEncoder::writeElementDefinitionSpec(const WireElementDefinitionSpec& spec) {
+    writeStr(spec.tagName);
+    writeStrList(spec.observedAttributes);
+    writeBool(spec.formAssociated);
+    writeU8(spec.controlStateSchema);
+    writeStr(spec.defaultAriaRole);
+    writeStrList(spec.templateSlots);
+    writeBool(spec.contextSpecificModifiers);
+    writeStrList(spec.jsProperties);
+    writeStrList(spec.jsMethods);
+    writeStrList(spec.dispatchedEvents);
+}
+
+void WireEncoder::writeDialectManifest(const WireDialectManifest& manifest) {
+    writeU32(kWireMagic);
+    writeStr(manifest.dialect);
+    writeStr(manifest.contentType);
+    writeStr(manifest.vssMediaType);
+    writeU32(static_cast<uint32_t>(manifest.elements.size()));
+    for (const auto& elem : manifest.elements) {
+        writeElementDefinitionSpec(elem);
+    }
+    writeStrList(manifest.modifiers);
+    writeStrList(manifest.nativeFunctions);
+    writeStrList(manifest.capabilityIds);
+}
+
+void WireEncoder::writeDevToolsOptions(const WireDevToolsOptions& opts) {
+    writeBool(opts.enabled);
+    writeStr(opts.host);
+    writeU16(opts.port);
+    writeBool(opts.enableMcp);
+    writeU16(opts.mcpPort);
+}
+
+void WireEncoder::writeDevToolsInfo(const WireDevToolsInfo& info) {
+    writeBool(info.active);
+    writeStr(info.inspectorUrl);
+    writeStr(info.frontendUrl);
+    writeStr(info.mcpUrl);
+    writeU16(info.port);
 }
 
 // ============================================================================
@@ -1060,6 +1121,64 @@ bool WireDecoder::readConsoleMessage(WireConsoleMessage& out) {
     return readU8(out.level) && readStr(out.message);
 }
 
+bool WireDecoder::readElementDefinitionSpec(WireElementDefinitionSpec& out) {
+    out = {};
+    return readStr(out.tagName)
+        && readStrList(out.observedAttributes)
+        && readBool(out.formAssociated)
+        && readU8(out.controlStateSchema)
+        && out.controlStateSchema <= 7u
+        && readStr(out.defaultAriaRole)
+        && readStrList(out.templateSlots)
+        && readBool(out.contextSpecificModifiers)
+        && readStrList(out.jsProperties)
+        && readStrList(out.jsMethods)
+        && readStrList(out.dispatchedEvents);
+}
+
+bool WireDecoder::readDialectManifest(WireDialectManifest& out) {
+    out = {};
+    uint32_t magic = 0;
+    uint32_t elemCount = 0;
+    if (!readU32(magic) || magic != kWireMagic
+        || !readStr(out.dialect)
+        || !readStr(out.contentType)
+        || !readStr(out.vssMediaType)
+        || !readU32(elemCount)
+        || elemCount > kMaxWireListItems) {
+        return false;
+    }
+    out.elements.reserve(static_cast<qsizetype>(elemCount));
+    for (uint32_t i = 0; i < elemCount; ++i) {
+        WireElementDefinitionSpec spec;
+        if (!readElementDefinitionSpec(spec)) {
+            return false;
+        }
+        out.elements.append(std::move(spec));
+    }
+    return readStrList(out.modifiers)
+        && readStrList(out.nativeFunctions)
+        && readStrList(out.capabilityIds);
+}
+
+bool WireDecoder::readDevToolsOptions(WireDevToolsOptions& out) {
+    out = {};
+    return readBool(out.enabled)
+        && readStr(out.host)
+        && readU16(out.port)
+        && readBool(out.enableMcp)
+        && readU16(out.mcpPort);
+}
+
+bool WireDecoder::readDevToolsInfo(WireDevToolsInfo& out) {
+    out = {};
+    return readBool(out.active)
+        && readStr(out.inspectorUrl)
+        && readStr(out.frontendUrl)
+        && readStr(out.mcpUrl)
+        && readU16(out.port);
+}
+
 // ============================================================================
 // Conversion & Normalization Helpers
 // ============================================================================
@@ -1095,6 +1214,14 @@ WireClientProfile toWireClientProfile(const ClientProfile& profile) {
         {QStringLiteral("reduced-motion"), profile.reducedMotion ? QStringLiteral("true") : QStringLiteral("false")},
         {QStringLiteral("locale"), profile.locale},
         {QStringLiteral("os"), profile.osVersion},
+        {QStringLiteral("input"), profile.input.isEmpty() ? QStringLiteral("mouse") : profile.input},
+        {QStringLiteral("orientation"), profile.orientation.isEmpty() ? QStringLiteral("landscape") : profile.orientation},
+        {QStringLiteral("contrast"), profile.contrast.isEmpty() ? QStringLiteral("normal") : profile.contrast},
+        {QStringLiteral("dir"), profile.dir.isEmpty() ? QStringLiteral("ltr") : profile.dir},
+        {QStringLiteral("tz"), profile.tz.isEmpty() ? QStringLiteral("UTC") : profile.tz},
+        {QStringLiteral("calendar"), profile.calendar.isEmpty() ? QStringLiteral("gregorian") : profile.calendar},
+        {QStringLiteral("measure"), profile.measure.isEmpty() ? QStringLiteral("metric") : profile.measure},
+        {QStringLiteral("hour-cycle"), profile.hourCycle.isEmpty() ? QStringLiteral("h23") : profile.hourCycle},
     };
     return wire;
 }
@@ -1103,69 +1230,259 @@ WireUserPreferences toWireUserPreferences(const ClientProfile& profile) {
     WireUserPreferences prefs;
     prefs.colorScheme = (profile.colorScheme == ColorScheme::Dark) ? 1u : 0u;
     prefs.reducedMotion = profile.reducedMotion;
-    prefs.highContrast = false;
+    prefs.highContrast = (profile.contrast.compare(QLatin1StringView("high"), Qt::CaseInsensitive) == 0);
     return prefs;
+}
+
+WireUserPreferences toWireUserPreferences(const UserPreferences& prefs) {
+    WireUserPreferences out;
+    out.colorScheme = prefs.colorScheme;
+    out.reducedMotion = prefs.reducedMotion;
+    out.highContrast = prefs.highContrast;
+    return out;
 }
 
 WireDialectCapabilities toWireDialectCapabilities(const DialectCapabilities& caps) {
     WireDialectCapabilities out;
     out.dialect = caps.dialect().isEmpty() ? QString(kDialectName) : caps.dialect();
     out.hasSignatureProbe = true;
-    // Populate supported modifiers so bare `modifier(name)` / `name()` checks match directly in Zig,
-    // while parameterized `@supports` queries invoke the native C probe trampoline!
-    static const QStringList kCommonModifiers = {
-        QStringLiteral("padding"),
-        QStringLiteral("margin"),
-        QStringLiteral("margins"),
-        QStringLiteral("spacing"),
-        QStringLiteral("background"),
-        QStringLiteral("foreground"),
-        QStringLiteral("color"),
-        QStringLiteral("corner-radius"),
-        QStringLiteral("cornerRadius"),
-        QStringLiteral("radius"),
-        QStringLiteral("border"),
-        QStringLiteral("border-width"),
-        QStringLiteral("border-color"),
-        QStringLiteral("shadow"),
-        QStringLiteral("elevation"),
-        QStringLiteral("opacity"),
-        QStringLiteral("font"),
-        QStringLiteral("font-family"),
-        QStringLiteral("font-size"),
-        QStringLiteral("font-weight"),
-        QStringLiteral("fontSize"),
-        QStringLiteral("fontWeight"),
-        QStringLiteral("fontFamily"),
-        QStringLiteral("fontItalic"),
-        QStringLiteral("fontMono"),
-        QStringLiteral("width"),
-        QStringLiteral("height"),
-        QStringLiteral("min-width"),
-        QStringLiteral("max-width"),
-        QStringLiteral("min-height"),
-        QStringLiteral("max-height"),
-        QStringLiteral("frame"),
-        QStringLiteral("alignment"),
-        QStringLiteral("fill-width"),
-        QStringLiteral("fill-height"),
-        QStringLiteral("blur"),
-        QStringLiteral("backdrop-blur"),
-        QStringLiteral("hyprland-blur"),
-        QStringLiteral("cursor"),
-        QStringLiteral("transition"),
-        QStringLiteral("animation"),
-        QStringLiteral("clip"),
-        QStringLiteral("scale"),
-        QStringLiteral("offset"),
-        QStringLiteral("z-index"),
-    };
-    for (const QString& m : kCommonModifiers) {
-        if (caps.hasModifier(m) || caps.hasProperty(m)) {
-            out.supportedModifiers.append(m);
-        }
+    out.supportedElements = caps.supportedElements();
+    out.supportedModifiers = caps.supportedModifiers();
+    return out;
+}
+
+WireControlState toWireControlState(const ControlState& state) {
+    WireControlState out;
+    if (const auto* s = std::get_if<TextControlState>(&state.value)) {
+        out.tag = WireControlState::Tag::Text;
+        out.textValue = s->text;
+        out.selectionStart = s->selectionStart;
+        out.selectionEnd = s->selectionEnd;
+    } else if (const auto* b = std::get_if<BoolControlState>(&state.value)) {
+        out.tag = WireControlState::Tag::Checked;
+        out.checkedValue = b->value;
+    } else if (const auto* n = std::get_if<NumberControlState>(&state.value)) {
+        out.tag = WireControlState::Tag::Numeric;
+        out.numericValue = n->value;
+        out.numericMin = n->min;
+        out.numericMax = n->max;
+        out.numericStep = n->step;
+    } else if (const auto* sel = std::get_if<SelectionControlState>(&state.value)) {
+        out.tag = WireControlState::Tag::Selection;
+        out.listValues = sel->selectedValues;
+    } else if (const auto* d = std::get_if<DateControlState>(&state.value)) {
+        out.tag = WireControlState::Tag::Date;
+        out.textValue = d->isoDate;
+    } else if (const auto* md = std::get_if<MultiDateControlState>(&state.value)) {
+        out.tag = WireControlState::Tag::MultiDate;
+        out.listValues = md->isoDates;
+    } else if (const auto* c = std::get_if<ColorControlState>(&state.value)) {
+        out.tag = WireControlState::Tag::Color;
+        out.textValue = c->colorHex;
+    } else {
+        out.tag = WireControlState::Tag::None;
     }
     return out;
+}
+
+ControlState fromWireControlState(const WireControlState& state) {
+    switch (state.tag) {
+    case WireControlState::Tag::None:
+        return ControlState::fromNone();
+    case WireControlState::Tag::Text:
+        return ControlState::fromText(state.textValue, state.selectionStart, state.selectionEnd);
+    case WireControlState::Tag::Checked:
+        return ControlState::fromBool(state.checkedValue);
+    case WireControlState::Tag::Selection:
+        return ControlState::fromSelection(state.listValues, state.listValues.isEmpty() ? -1 : 0);
+    case WireControlState::Tag::Numeric:
+        return ControlState::fromNumber(state.numericValue, state.numericMin, state.numericMax, state.numericStep);
+    case WireControlState::Tag::Date:
+        return ControlState::fromDate(state.textValue);
+    case WireControlState::Tag::MultiDate:
+        return ControlState::fromMultiDate(state.listValues);
+    case WireControlState::Tag::Color:
+        return ControlState::fromColor(state.textValue);
+    }
+    return ControlState::fromNone();
+}
+
+WireInputEvent toWireInputEvent(const InputEvent& event) {
+    WireInputEvent out;
+    out.nodeId = event.nodeId;
+    switch (event.kind) {
+    case InputEvent::Kind::Activate:
+        out.tag = WireInputEvent::Tag::Activate;
+        break;
+    case InputEvent::Kind::EditControl:
+        out.tag = WireInputEvent::Tag::EditControl;
+        if (event.controlState.has_value()) {
+            out.controlState = toWireControlState(*event.controlState);
+        }
+        break;
+    case InputEvent::Kind::FocusChanged:
+        out.tag = WireInputEvent::Tag::Focus;
+        out.optionalNodeId = event.focused ? std::optional<uint64_t>(event.nodeId) : std::nullopt;
+        break;
+    case InputEvent::Kind::Key:
+        out.tag = WireInputEvent::Tag::Key;
+        out.optionalNodeId = event.nodeId != kInvalidNodeId ? std::optional<uint64_t>(event.nodeId) : std::nullopt;
+        out.key = event.key;
+        out.code = event.code;
+        out.flag = event.isDown;
+        out.modifiers = event.modifiers;
+        break;
+    case InputEvent::Kind::Ime:
+        out.tag = WireInputEvent::Tag::Ime;
+        out.imePhase = static_cast<uint8_t>(event.imePhase);
+        out.name = event.imeText;
+        break;
+    case InputEvent::Kind::Hover:
+        out.tag = WireInputEvent::Tag::Hover;
+        out.flag = event.hovering;
+        break;
+    case InputEvent::Kind::CustomEvent: {
+        out.tag = WireInputEvent::Tag::CustomEvent;
+        out.name = event.eventName;
+        if (event.detailJson.has_value()) {
+            out.detailJson = event.detailJson;
+        } else if (!event.payload.isEmpty()) {
+            const QJsonObject obj = QJsonObject::fromVariantMap(event.payload);
+            out.detailJson = QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+        }
+        break;
+    }
+    case InputEvent::Kind::AttributeMutation:
+        out.tag = WireInputEvent::Tag::AttributeMutation;
+        out.name = event.attributeName;
+        out.value = event.attributeValue;
+        out.eventName = event.eventName;
+        out.detailJson = event.detailJson;
+        break;
+    }
+    return out;
+}
+
+InputEvent fromWireInputEvent(TabId tabId, const WireInputEvent& ev) {
+    switch (ev.tag) {
+    case WireInputEvent::Tag::Activate:
+        return InputEvent::activate(tabId, ev.nodeId);
+    case WireInputEvent::Tag::EditControl:
+        return InputEvent::editControl(tabId, ev.nodeId, fromWireControlState(ev.controlState));
+    case WireInputEvent::Tag::Key:
+        return InputEvent::keyEvent(tabId, ev.optionalNodeId, ev.key, ev.code, ev.flag, ev.modifiers);
+    case WireInputEvent::Tag::Ime:
+        return InputEvent::imeEvent(tabId, ev.nodeId, static_cast<ImePhase>(ev.imePhase), ev.name);
+    case WireInputEvent::Tag::Focus:
+        return InputEvent::focusChanged(tabId, ev.optionalNodeId.value_or(kInvalidNodeId), ev.optionalNodeId.has_value());
+    case WireInputEvent::Tag::Hover:
+        return InputEvent::hoverEvent(tabId, ev.nodeId, ev.flag);
+    case WireInputEvent::Tag::CustomEvent: {
+        QVariantMap payload;
+        if (ev.detailJson.has_value()) {
+            const QJsonDocument doc = QJsonDocument::fromJson(ev.detailJson->toUtf8());
+            if (doc.isObject()) {
+                payload = doc.object().toVariantMap();
+            }
+        }
+        return InputEvent::customEvent(tabId, ev.nodeId, ev.name, std::move(payload), ev.detailJson);
+    }
+    case WireInputEvent::Tag::AttributeMutation:
+        return InputEvent::attributeMutation(tabId, ev.nodeId, ev.name, ev.value, ev.eventName, ev.detailJson);
+    }
+    return InputEvent::activate(tabId, ev.nodeId);
+}
+
+WireDialectManifest toWireDialectManifest(const DialectManifest& manifest) {
+    WireDialectManifest out;
+    out.dialect = manifest.dialect;
+    out.contentType = manifest.contentType;
+    out.vssMediaType = manifest.vssMediaType;
+    out.elements.reserve(manifest.elements.size());
+    for (const auto& el : manifest.elements) {
+        WireElementDefinitionSpec w;
+        w.tagName = el.tagName;
+        w.observedAttributes = el.observedAttributes;
+        w.formAssociated = el.formAssociated;
+        w.controlStateSchema = static_cast<uint8_t>(el.controlStateSchema);
+        w.defaultAriaRole = el.defaultAriaRole;
+        w.templateSlots = el.templateSlots;
+        w.contextSpecificModifiers = el.contextSpecificModifiers;
+        w.jsProperties = el.jsProperties;
+        w.jsMethods = el.jsMethods;
+        w.dispatchedEvents = el.dispatchedEvents;
+        out.elements.append(std::move(w));
+    }
+    out.modifiers = manifest.modifiers;
+    out.nativeFunctions = manifest.nativeFunctions;
+    out.capabilityIds = manifest.capabilityIds;
+    return out;
+}
+
+DialectManifest fromWireDialectManifest(const WireDialectManifest& wire) {
+    DialectManifest out;
+    out.dialect = wire.dialect;
+    out.contentType = wire.contentType;
+    out.vssMediaType = wire.vssMediaType;
+    out.elements.reserve(wire.elements.size());
+    for (const auto& w : wire.elements) {
+        ElementDefinitionSpec el;
+        el.tagName = w.tagName;
+        el.observedAttributes = w.observedAttributes;
+        el.formAssociated = w.formAssociated;
+        el.controlStateSchema = static_cast<ControlStateSchema>(w.controlStateSchema);
+        el.defaultAriaRole = w.defaultAriaRole;
+        el.templateSlots = w.templateSlots;
+        el.contextSpecificModifiers = w.contextSpecificModifiers;
+        el.jsProperties = w.jsProperties;
+        el.jsMethods = w.jsMethods;
+        el.dispatchedEvents = w.dispatchedEvents;
+        out.elements.append(std::move(el));
+    }
+    out.modifiers = wire.modifiers;
+    out.nativeFunctions = wire.nativeFunctions;
+    out.capabilityIds = wire.capabilityIds;
+    return out;
+}
+
+WireDevToolsOptions toWireDevToolsOptions(const DevToolsOptions& opts) {
+    WireDevToolsOptions out;
+    out.enabled = opts.enabled;
+    out.host = opts.host;
+    out.port = opts.port;
+    out.enableMcp = opts.enableMcp;
+    out.mcpPort = opts.mcpPort;
+    return out;
+}
+
+DevToolsInfo fromWireDevToolsInfo(const WireDevToolsInfo& wire) {
+    DevToolsInfo out;
+    out.active = wire.active;
+    out.inspectorUrl = wire.inspectorUrl;
+    out.frontendUrl = wire.frontendUrl;
+    out.mcpUrl = wire.mcpUrl;
+    out.port = wire.port;
+    return out;
+}
+
+WireCssEnv toWireCssEnv(const CssEnv& env) {
+    return WireCssEnv{
+        env.safeAreaTop,
+        env.safeAreaBottom,
+        env.safeAreaLeading,
+        env.safeAreaTrailing,
+        env.keyboardInsetBottom,
+        env.preferredTextScale,
+    };
+}
+
+WireReachabilityState toWireReachabilityState(const ReachabilityState& state) {
+    return WireReachabilityState{
+        state.isConnected,
+        state.isExpensive,
+        state.isConstrained,
+        state.interfaceKind,
+    };
 }
 
 WireSubtreeNode toWireSubtreeNode(const SubtreeNode& node, const VssEvalState* evalState) {
@@ -1189,8 +1506,12 @@ WireSubtreeNode toWireSubtreeNode(const SubtreeNode& node, const VssEvalState* e
         out.attributes.append(WireKeyValue{it.key(), it.value()});
     }
 
+    if (node.controlState.has_value()) {
+        out.controlState = toWireControlState(*node.controlState);
+    }
+
     if (node.kind == NodeKind::Element) {
-        uint32_t bits = 0;
+        uint32_t bits = node.interactionStates;
         const bool isFocused = (evalState != nullptr && evalState->focusedNodeId.has_value()
                                 && *evalState->focusedNodeId == node.id)
             || isBooleanAttrTrue(node, u"focused")
@@ -1260,6 +1581,11 @@ SubtreeNode fromWireSubtreeNode(const WireSubtreeNode& node, bool preserveSpaceI
         }
     }
 
+    if (node.controlState.tag != WireControlState::Tag::None) {
+        out.controlState = fromWireControlState(node.controlState);
+    }
+    out.interactionStates = node.interactionStates;
+
     out.children.reserve(node.children.size());
     for (const WireSubtreeNode& child : node.children) {
         if (child.kind == WireNodeKind::Comment || child.kind == WireNodeKind::DocumentType) {
@@ -1306,6 +1632,8 @@ FontFaceDescriptor fromWireFontFace(const WireFontFacePayload& payload) {
         desc.display = QStringLiteral("swap");
         break;
     }
+    desc.inlineData = payload.data;
+    desc.fileExtension = payload.fileExtension;
     return desc;
 }
 

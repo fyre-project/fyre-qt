@@ -1084,6 +1084,71 @@ QString ShowcaseDocuments::vmlForRoute(
                 .arg(rows));
     }
 
+    // 16. /graphics
+    if (path == u"/graphics") {
+        return wrapDocument(
+            QStringLiteral("Graphics, Shapes & SwiftUI-Parity Controls"),
+            {},
+            QStringLiteral(
+                "      <Card class=\"surface-card\">\n"
+                "        <RowLayout spacing=\"12\">\n"
+                "          <Icon name=\"shapes\" size=\"34\" variant=\"accent\"/>\n"
+                "          <ColumnLayout spacing=\"2\" fill=\"true\">\n"
+                "            <Text class=\"hero-title\">Graphics, Vector Shapes &amp; Parity Controls</Text>\n"
+                "            <Text class=\"hero-subtitle\">Context-specific Shape modifiers (fill, stroke, trim), ZStack, Gauge, AsyncImage slots, KeyframeAnimator, and desktop pickers.</Text>\n"
+                "          </ColumnLayout>\n"
+                "          <Badge variant=\"info\">ROUTE 16</Badge>\n"
+                "        </RowLayout>\n"
+                "      </Card>\n"
+                "      <GridLayout columns=\"2\" spacing=\"12\">\n"
+                "        <GroupBox title=\"Vector Shapes &amp; Trim\">\n"
+                "          <Flow spacing=\"14\">\n"
+                "            <RoundedRectangle cornerRadius=\"12\" width=\"96\" height=\"56\" style=\"fill('#7aa2f7');\"/>\n"
+                "            <Circle size=\"58\" style=\"trim(from: 0.0, to: 0.78); stroke('#9ece6a', lineWidth: 5);\"/>\n"
+                "            <Capsule width=\"104\" height=\"38\" style=\"fill('#bb9af7'); stroke('#c0caf5', lineWidth: 2);\"/>\n"
+                "            <Ellipse width=\"92\" height=\"52\" style=\"fill('#7dcfff');\"/>\n"
+                "          </Flow>\n"
+                "        </GroupBox>\n"
+                "        <GroupBox title=\"ZStack, Gauge &amp; KeyframeAnimator\">\n"
+                "          <RowLayout spacing=\"16\">\n"
+                "            <ZStack alignment=\"center\">\n"
+                "              <Circle size=\"70\" style=\"fill('#222b49'); stroke('#7aa2f7', lineWidth: 3);\"/>\n"
+                "              <Badge variant=\"accent\">Z-TOP</Badge>\n"
+                "            </ZStack>\n"
+                "            <Gauge value=\"78\" min=\"0\" max=\"100\" gaugeStyle=\"circular\" label=\"GPU\"/>\n"
+                "            <KeyframeAnimator running=\"false\" duration=\"1200\">KF</KeyframeAnimator>\n"
+                "          </RowLayout>\n"
+                "          <Gauge value=\"64\" min=\"0\" max=\"100\" label=\"Memory Budget\"/>\n"
+                "        </GroupBox>\n"
+                "      </GridLayout>\n"
+                "      <GridLayout columns=\"2\" spacing=\"12\">\n"
+                "        <GroupBox title=\"AsyncImage Phase Slots\">\n"
+                "          <RowLayout spacing=\"12\">\n"
+                "            <AsyncImage url=\"image://fyre/aurora\" width=\"170\" height=\"92\">\n"
+                "              <Text template=\"phase.empty\">Loading...</Text>\n"
+                "              <Badge template=\"phase.failure\" variant=\"danger\">Failed</Badge>\n"
+                "            </AsyncImage>\n"
+                "            <AsyncImage url=\"image://fyre/broken\" width=\"170\" height=\"92\">\n"
+                "              <Badge template=\"phase.failure\" variant=\"danger\">Phase Failure Slot</Badge>\n"
+                "            </AsyncImage>\n"
+                "          </RowLayout>\n"
+                "        </GroupBox>\n"
+                "        <GroupBox title=\"Desktop Pickers &amp; Steppers\">\n"
+                "          <LabeledContent label=\"Renderer\"><Picker options=\"Vulkan,Metal,OpenGL,Software\" selection=\"Metal\"/></LabeledContent>\n"
+                "          <LabeledContent label=\"Release Date\"><DatePicker value=\"2026-12-13\"/></LabeledContent>\n"
+                "          <LabeledContent label=\"Accent Swatch\"><ColorPicker value=\"#7aa2f7\"/></LabeledContent>\n"
+                "          <LabeledContent label=\"Workers\"><Stepper value=\"4\" min=\"1\" max=\"16\" step=\"1\"/></LabeledContent>\n"
+                "        </GroupBox>\n"
+                "      </GridLayout>\n"
+                "      <HSplitView height=\"150\">\n"
+                "        <DisclosureGroup title=\"Inspector Metadata\" isExpanded=\"true\">\n"
+                "          <LabeledContent label=\"Dialect\" value=\"text/qt+vml\"/>\n"
+                "          <LabeledContent label=\"Stylesheet\" value=\"text/qt+vss\"/>\n"
+                "        </DisclosureGroup>\n"
+                "        <ContentUnavailableView icon=\"shapes\" title=\"Select a Vector Layer\" description=\"Choose any primitive on the left to inspect its geometry snapshot.\"/>\n"
+                "      </HSplitView>"));
+    }
+
     return {};
 }
 

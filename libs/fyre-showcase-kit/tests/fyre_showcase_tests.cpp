@@ -1,5 +1,9 @@
 #include "fyre/showcase/showcase_kit.h"
 
+#include <QFont>
+#include <QFontDatabase>
+#include <QFontMetricsF>
+#include <QGuiApplication>
 #include <QQmlComponent>
 #include <QQmlEngine>
 #include <QQuickStyle>
@@ -14,14 +18,23 @@ class FyreShowcaseTests : public QObject {
 
 private slots:
     void initTestCase() {
+        if (QGuiApplication::platformName() == QLatin1StringView("offscreen")) {
+            QFont::insertSubstitution(QStringLiteral("Sans Serif"), QStringLiteral("Helvetica"));
+            QFont::insertSubstitution(QStringLiteral("Monospace"), QStringLiteral("Menlo"));
+            QGuiApplication::setFont(QFont(QStringLiteral("Helvetica"), 13));
+            // Pre-warm QOffscreenIntegration's one-time font alias table before strict QML warning capture.
+            QtMessageHandler prev = qInstallMessageHandler([](QtMsgType, const QMessageLogContext&, const QString&) {});
+            (void)QFontMetricsF(QFontDatabase::systemFont(QFontDatabase::FixedFont)).height();
+            qInstallMessageHandler(prev);
+        }
         QQuickStyle::setStyle(QStringLiteral("Basic"));
         initFyreQtResources();
     }
 
-    void testAllFifteenRoutesLoadWithZeroDiagnostics() {
+    void testAllSixteenRoutesLoadWithZeroDiagnostics() {
         ShowcaseController controller;
         const auto& routes = allShowcaseRoutes();
-        QCOMPARE(routes.size(), 15);
+        QCOMPARE(routes.size(), 16);
 
         for (const auto& route : routes) {
             controller.selectRoute(route.path);
@@ -290,7 +303,44 @@ private slots:
         QCOMPARE(controller.session()->diagnosticCount(), 0);
     }
 
-    void testAllFifteenRoutesRenderInQmlZeroWarnings() {
+    void testGraphicsRouteInspectorAndLifecycleSimulator() {
+        ShowcaseController controller;
+        controller.selectRoute(QStringLiteral("/graphics"));
+        QCOMPARE(controller.activeRoutePath(), QStringLiteral("/graphics"));
+        QCOMPARE(controller.session()->diagnosticCount(), 0);
+        QVERIFY(controller.currentVmlSource().contains(QStringLiteral("<RoundedRectangle")));
+        QVERIFY(controller.currentVmlSource().contains(QStringLiteral("<AsyncImage")));
+        QVERIFY(controller.currentVmlSource().contains(QStringLiteral("<Gauge")));
+        QVERIFY(controller.currentVmlSource().contains(QStringLiteral("<ZStack")));
+
+        // Syntax highlighter & line-number gutter
+        const QString vmlHtml = controller.highlightSourceHtml(controller.currentVmlSource(), QStringLiteral("vml"));
+        QVERIFY(vmlHtml.contains(QStringLiteral("<pre")));
+        QVERIFY(vmlHtml.contains(QStringLiteral("<span")));
+        const QString vssHtml = controller.highlightSourceHtml(controller.qtVssSource(), QStringLiteral("vss"));
+        QVERIFY(vssHtml.contains(QStringLiteral("<span")));
+        const QString jsonHtml = controller.highlightSourceHtml(controller.currentManifestJson(), QStringLiteral("json"));
+        QVERIFY(jsonHtml.contains(QStringLiteral("<span")));
+        QVERIFY(controller.currentManifestJson().contains(QStringLiteral("\"dialect\"")));
+        QVERIFY(controller.lineNumbersText(QStringLiteral("a\nb\nc")) == QStringLiteral("1\n2\n3"));
+
+        // Lifecycle simulator & reduced motion
+        controller.setReducedMotion(true);
+        QVERIFY(controller.reducedMotion());
+        controller.setReducedMotion(false);
+        QVERIFY(!controller.reducedMotion());
+
+        controller.simulateLifecycleState(QStringLiteral("connecting"));
+        QCOMPARE(controller.session()->connectionState(), QStringLiteral("connecting"));
+        controller.simulateLifecycleState(QStringLiteral("launch"));
+        QCOMPARE(controller.session()->connectionState(), QStringLiteral("launch"));
+        controller.simulateLifecycleState(QStringLiteral("pressure-warning"));
+        controller.simulateLifecycleState(QStringLiteral("pressure-critical"));
+        controller.simulateLifecycleState(QStringLiteral("online"));
+        QCOMPARE(controller.session()->connectionState(), QStringLiteral("connected"));
+    }
+
+    void testAllSixteenRoutesRenderInQmlZeroWarnings() {
         static QStringList warnings;
         warnings.clear();
 
@@ -323,7 +373,7 @@ private slots:
         qInstallMessageHandler(prev);
 
         QVERIFY2(warnings.isEmpty(),
-                 qPrintable(QStringLiteral("QML runtime warnings across 15 routes:\n") + warnings.join(u'\n')));
+                 qPrintable(QStringLiteral("QML runtime warnings across 16 routes:\n") + warnings.join(u'\n')));
     }
 };
 
