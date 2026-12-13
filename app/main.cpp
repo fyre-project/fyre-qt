@@ -1,0 +1,136 @@
+#include "fyre/qt/fyre_engine.h"
+#include "fyre/showcase/showcase_controller.h"
+
+#include <QCommandLineOption>
+#include <QCommandLineParser>
+#include <QDir>
+#include <QFileInfo>
+#include <QGuiApplication>
+#include <QQmlApplicationEngine>
+#include <QQmlContext>
+#include <QQuickStyle>
+#include <QQuickWindow>
+#include <QTimer>
+
+#include <iostream>
+
+int main(int argc, char* argv[]) {
+    QGuiApplication app(argc, argv);
+    app.setApplicationName(QStringLiteral("FyreQtShowcase"));
+    app.setApplicationVersion(QStringLiteral("0.1.0"));
+    app.setOrganizationName(QStringLiteral("Fyre"));
+
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    fyre::qt::initFyreQtResources();
+
+    QCommandLineParser parser;
+    parser.setApplicationDescription(QStringLiteral("Fyre Qt 6.12 / Qt Quick Omarchy 4 Showcase"));
+    parser.addHelpOption();
+    parser.addVersionOption();
+
+    const QCommandLineOption routeOpt(
+        QStringLiteral("route"),
+        QStringLiteral("Initial showcase route path (e.g. /counter, /vss, /desktop-native)."),
+        QStringLiteral("path"),
+        QStringLiteral("/counter"));
+    const QCommandLineOption themeOpt(
+        QStringLiteral("theme"),
+        QStringLiteral("Initial Omarchy theme (tokyo-night|catppuccin|nord|gruvbox|everforest|light)."),
+        QStringLiteral("theme"),
+        QStringLiteral("tokyo-night"));
+    const QCommandLineOption targetOpt(
+        QStringLiteral("target"),
+        QStringLiteral("Target desktop platform (omarchy|kde|gnome|wayland|macos|windows|embedded)."),
+        QStringLiteral("target"),
+        QStringLiteral("omarchy"));
+    const QCommandLineOption screenshotOpt(
+        QStringLiteral("screenshot"),
+        QStringLiteral("Render window, save screenshot PNG to path, and exit."),
+        QStringLiteral("file"));
+    const QCommandLineOption widthOpt(
+        QStringLiteral("width"),
+        QStringLiteral("Initial window width in pixels."),
+        QStringLiteral("px"),
+        QStringLiteral("1280"));
+    const QCommandLineOption heightOpt(
+        QStringLiteral("height"),
+        QStringLiteral("Initial window height in pixels."),
+        QStringLiteral("px"),
+        QStringLiteral("820"));
+    const QCommandLineOption inspectorOpt(
+        QStringLiteral("inspector"),
+        QStringLiteral("Open the right-hand Source Inspector drawer on startup."));
+
+    parser.addOption(routeOpt);
+    parser.addOption(themeOpt);
+    parser.addOption(targetOpt);
+    parser.addOption(screenshotOpt);
+    parser.addOption(widthOpt);
+    parser.addOption(heightOpt);
+    parser.addOption(inspectorOpt);
+    parser.process(app);
+
+    fyre::showcase::ShowcaseController controller;
+
+    QString themeArg = parser.value(themeOpt).trimmed().toLower();
+    if (themeArg == QLatin1StringView("light")) {
+        themeArg = QStringLiteral("system-light");
+    }
+    controller.setTheme(themeArg);
+    controller.setTargetPlatform(parser.value(targetOpt));
+    controller.selectRoute(parser.value(routeOpt));
+
+    bool okW = false;
+    bool okH = false;
+    const int winW = std::max(960, parser.value(widthOpt).toInt(&okW));
+    const int winH = std::max(620, parser.value(heightOpt).toInt(&okH));
+
+    QQmlApplicationEngine qmlEngine;
+    fyre::qt::FyreEngine::registerQmlImageProvider(&qmlEngine);
+
+    qmlEngine.rootContext()->setContextProperty(QStringLiteral("showcase"), &controller);
+    qmlEngine.rootContext()->setContextProperty(QStringLiteral("initialWindowWidth"), okW ? winW : 1280);
+    qmlEngine.rootContext()->setContextProperty(QStringLiteral("initialWindowHeight"), okH ? winH : 820);
+    qmlEngine.rootContext()->setContextProperty(QStringLiteral("initialInspectorOpen"), parser.isSet(inspectorOpt));
+
+    QObject::connect(
+        &qmlEngine,
+        &QQmlApplicationEngine::objectCreationFailed,
+        &app,
+        []() { QCoreApplication::exit(1); },
+        Qt::QueuedConnection);
+
+    qmlEngine.load(QUrl(QStringLiteral("qrc:/fyre/showcase/Main.qml")));
+    if (qmlEngine.rootObjects().isEmpty()) {
+        return 1;
+    }
+
+    const QString screenshotPath = parser.value(screenshotOpt).trimmed();
+    if (!screenshotPath.isEmpty()) {
+        auto* window = qobject_cast<QQuickWindow*>(qmlEngine.rootObjects().first());
+        if (window == nullptr) {
+            std::cerr << "Error: root QML object is not a QQuickWindow.\n";
+            return 2;
+        }
+        window->requestUpdate();
+
+        QTimer::singleShot(450, window, [window, screenshotPath]() {
+            const QFileInfo fi(screenshotPath);
+            if (!fi.dir().exists()) {
+                QDir().mkpath(fi.dir().absolutePath());
+            }
+            const QImage frame = window->grabWindow();
+            if (frame.isNull() || !frame.save(screenshotPath)) {
+                std::cerr << "Error: failed to save screenshot to "
+                          << screenshotPath.toStdString() << "\n";
+                QCoreApplication::exit(3);
+                return;
+            }
+            std::cout << "Saved screenshot: " << screenshotPath.toStdString()
+                      << " (" << frame.width() << "x" << frame.height() << ")\n";
+            QCoreApplication::quit();
+        });
+    }
+
+    return app.exec();
+}

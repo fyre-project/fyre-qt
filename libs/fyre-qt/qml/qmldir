@@ -1,0 +1,6 @@
+module Fyre.Qt
+FyreView 1.0 FyreView.qml
+FyreNodeView 1.0 FyreNodeView.qml
+FyreChildSlot 1.0 FyreChildSlot.qml
+FyreDialogOverlay 1.0 FyreDialogOverlay.qml
+FyreLifecycleOverlay 1.0 FyreLifecycleOverlay.qml
