@@ -17,6 +17,25 @@ qt_add_resources(FyreQtShowcase "fyre_showcase_app_qml"
         qml/Main.qml
 )
 
+qt_add_resources(FyreQtShowcase "fyre_showcase_app_assets"
+    PREFIX "/fyre/showcase"
+    FILES
+        resources/fyre-mark.png
+        resources/fyre-appicon.png
+)
+
+get_target_property(_fyre_is_macos_bundle FyreQtShowcase MACOSX_BUNDLE)
+if(APPLE AND _fyre_is_macos_bundle)
+    set(FYRE_MACOS_ICON "${CMAKE_CURRENT_SOURCE_DIR}/resources/fyre.icns")
+    set_source_files_properties("${FYRE_MACOS_ICON}" PROPERTIES
+        MACOSX_PACKAGE_LOCATION "Resources"
+    )
+    target_sources(FyreQtShowcase PRIVATE "${FYRE_MACOS_ICON}")
+    set_target_properties(FyreQtShowcase PROPERTIES
+        MACOSX_BUNDLE_ICON_FILE "fyre.icns"
+    )
+endif()
+
 target_compile_features(FyreQtShowcase PRIVATE cxx_std_20)
 
 target_link_libraries(FyreQtShowcase

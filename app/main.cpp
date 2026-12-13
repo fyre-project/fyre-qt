@@ -6,6 +6,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QIcon>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
@@ -19,6 +20,7 @@ int main(int argc, char* argv[]) {
     app.setApplicationName(QStringLiteral("FyreQtShowcase"));
     app.setApplicationVersion(QStringLiteral("0.1.0"));
     app.setOrganizationName(QStringLiteral("Fyre"));
+    app.setWindowIcon(QIcon(QStringLiteral(":/fyre/showcase/resources/fyre-appicon.png")));
 
     QQuickStyle::setStyle(QStringLiteral("Basic"));
     fyre::qt::initFyreQtResources();

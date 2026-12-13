@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/fyre-project/fyre-brand/main/svg/fyre-lockup-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/fyre-project/fyre-brand/main/svg/fyre-lockup-light.svg" />
+    <img alt="fyre" src="https://raw.githubusercontent.com/fyre-project/fyre-brand/main/svg/fyre-lockup-dark.svg" height="64" />
+  </picture>
+</p>
+
 # Fyre Qt
 
 Native **Qt 6 / Qt Quick (QML)** client and interactive 15-screen showcase for **Fyre** (`text/qt+vml` & `text/qt+vss`), crafted out of the box for **Omarchy 4 (Hyprland + Quickshell)**, **KDE Plasma 6**, **GNOME / Wayland**, **macOS**, **Windows**, and **Qt Embedded**.

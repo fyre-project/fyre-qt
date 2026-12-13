@@ -75,17 +75,21 @@ ApplicationWindow {
                         spacing: 12
 
                         Rectangle {
-                            width: 34
-                            height: 34
+                            implicitWidth: 36
+                            implicitHeight: 36
                             radius: 9
-                            color: theme.accent
+                            color: "#0B0C12"
+                            border.width: 1
+                            border.color: theme.isDark ? Qt.rgba(1, 1, 1, 0.14) : Qt.rgba(11, 12, 18, 0.18)
 
-                            Text {
+                            Image {
                                 anchors.centerIn: parent
-                                text: "F"
-                                color: theme.accentText
-                                font.pixelSize: 18
-                                font.weight: Font.Black
+                                width: 28
+                                height: 28
+                                source: "qrc:/fyre/showcase/resources/fyre-mark.png"
+                                fillMode: Image.PreserveAspectFit
+                                smooth: true
+                                mipmap: true
                             }
                         }
 
