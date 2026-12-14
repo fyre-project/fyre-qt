@@ -1,7 +1,6 @@
 #pragma once
 
-#include "fyre/bridge/profile.h"
-#include "fyre/bridge/types.h"
+#include "fyre/qt/fyre_qt_types.h"
 
 #include <QObject>
 #include <QPointer>
@@ -22,15 +21,20 @@ public:
     void attachWindow(QQuickWindow* window);
     void setReducedMotion(bool reducedMotion);
     void setHighContrast(bool highContrast);
-    void setSafeAreaInsets(double top, double bottom, double leading, double trailing, double keyboardBottom = 0.0);
-    void setPreferredTextScale(double scale);
+    // Physical TRBL insets (CSS Environment Variables Level 1) + keyboard height
+    void setSafeAreaInsets(
+        double top,
+        double right,
+        double bottom,
+        double left,
+        double keyboardHeight = 0.0);
     void setStageViewportOwned(bool owned) { m_stageViewportOwned = owned; }
     void syncNow();
 
     [[nodiscard]] bool reducedMotion() const { return m_reducedMotion; }
     [[nodiscard]] bool highContrast() const { return m_highContrast; }
     [[nodiscard]] double currentRefreshRateHz() const;
-    [[nodiscard]] fyre::bridge::CssEnv cssEnv() const { return m_cssEnv; }
+    [[nodiscard]] fyre::bridge::CSSEnv cssEnv() const { return m_cssEnv; }
 
 signals:
     void environmentChanged();
@@ -45,7 +49,7 @@ private:
     bool m_reducedMotion = false;
     bool m_highContrast = false;
     bool m_stageViewportOwned = false;
-    fyre::bridge::CssEnv m_cssEnv;
+    fyre::bridge::CSSEnv m_cssEnv;
 };
 
 } // namespace fyre::qt

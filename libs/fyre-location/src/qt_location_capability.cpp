@@ -2,6 +2,8 @@
 
 #include <QDateTime>
 
+#include <cmath>
+
 #ifdef FYRE_HAS_QT_POSITIONING
 #include <QGeoPositionInfo>
 #include <QGeoPositionInfoSource>
@@ -11,24 +13,36 @@ namespace fyre::location {
 
 namespace {
 
+bool isValidCoordinate(const LocationCoordinate& pos) {
+    if (!std::isfinite(pos.latitude) || !std::isfinite(pos.longitude)
+        || !std::isfinite(pos.accuracy) || !std::isfinite(pos.timestamp)) {
+        return false;
+    }
+    if (pos.latitude < -90.0 || pos.latitude > 90.0) {
+        return false;
+    }
+    if (pos.longitude < -180.0 || pos.longitude > 180.0) {
+        return false;
+    }
+    if (pos.accuracy < 0.0) {
+        return false;
+    }
+    return true;
+}
+
 class DefaultQtLocationProvider final : public LocationProvider {
 public:
     QString authorizationStatus() const override {
 #ifdef FYRE_HAS_QT_POSITIONING
-        auto* source = QGeoPositionInfoSource::createDefaultSource(nullptr);
+        std::unique_ptr<QGeoPositionInfoSource> source(QGeoPositionInfoSource::createDefaultSource(nullptr));
         if (source != nullptr) {
-            delete source;
-            return QStringLiteral("authorized");
+            return QStringLiteral("granted");
         }
 #endif
         return QStringLiteral("unavailable");
     }
 
-    bool requestPermission() override {
-        return authorizationStatus() == QLatin1StringView("authorized");
-    }
-
-    std::optional<LocationCoordinate> currentPosition() override {
+    std::optional<LocationCoordinate> currentPosition(bool /*enableHighAccuracy*/, double /*timeoutMs*/) override {
 #ifdef FYRE_HAS_QT_POSITIONING
         std::unique_ptr<QGeoPositionInfoSource> source(QGeoPositionInfoSource::createDefaultSource(nullptr));
         if (source != nullptr) {
@@ -38,10 +52,16 @@ public:
                 LocationCoordinate out;
                 out.latitude = c.latitude();
                 out.longitude = c.longitude();
-                out.altitude = c.altitude();
-                out.horizontalAccuracy = info.attribute(QGeoPositionInfo::HorizontalAccuracy);
-                out.timestampMs = info.timestamp().toMSecsSinceEpoch();
-                return out;
+                const double acc = info.hasAttribute(QGeoPositionInfo::HorizontalAccuracy)
+                    ? info.attribute(QGeoPositionInfo::HorizontalAccuracy)
+                    : 0.0;
+                out.accuracy = acc;
+                out.timestamp = static_cast<double>(
+                    info.timestamp().isValid() ? info.timestamp().toMSecsSinceEpoch()
+                                               : QDateTime::currentMSecsSinceEpoch());
+                if (isValidCoordinate(out)) {
+                    return out;
+                }
             }
         }
 #endif
@@ -51,13 +71,13 @@ public:
 
 } // namespace
 
-QtLocationCapability::QtLocationCapability()
+QtGeolocationCapability::QtGeolocationCapability()
     : m_provider(std::make_shared<DefaultQtLocationProvider>()) {}
 
-QtLocationCapability::QtLocationCapability(std::shared_ptr<LocationProvider> provider)
+QtGeolocationCapability::QtGeolocationCapability(std::shared_ptr<LocationProvider> provider)
     : m_provider(provider ? std::move(provider) : std::make_shared<DefaultQtLocationProvider>()) {}
 
-bool QtLocationCapability::hasQtPositioningBackend() {
+bool QtGeolocationCapability::hasQtPositioningBackend() {
 #ifdef FYRE_HAS_QT_POSITIONING
     return true;
 #else
@@ -65,44 +85,47 @@ bool QtLocationCapability::hasQtPositioningBackend() {
 #endif
 }
 
-QJsonObject QtLocationCapability::invoke(const QString& method, const QJsonObject& /*payload*/) {
-    if (method == QLatin1StringView("authorizationStatus")) {
+QJsonObject QtGeolocationCapability::invoke(const QString& method, const QJsonObject& payload) {
+    if (method != QLatin1StringView("getCurrentPosition")) {
         return QJsonObject{
-            {QStringLiteral("ok"), true},
-            {QStringLiteral("status"), m_provider->authorizationStatus()},
-            {QStringLiteral("backendAvailable"), hasQtPositioningBackend()},
+            {QStringLiteral("error"), QStringLiteral("UNSUPPORTED_METHOD")},
+            {QStringLiteral("message"), QStringLiteral("Unknown geolocation method '%1'.").arg(method)},
         };
     }
-    if (method == QLatin1StringView("requestPermission")) {
-        const bool granted = m_provider->requestPermission();
+
+    const QString status = m_provider->authorizationStatus().trimmed().toLower();
+    if (status == QLatin1StringView("denied") || status == QLatin1StringView("permission_denied")) {
         return QJsonObject{
-            {QStringLiteral("ok"), true},
-            {QStringLiteral("granted"), granted},
-            {QStringLiteral("status"), m_provider->authorizationStatus()},
+            {QStringLiteral("error"), QStringLiteral("permission_denied")},
         };
     }
-    if (method == QLatin1StringView("getCurrentPosition")) {
-        const auto pos = m_provider->currentPosition();
-        if (!pos.has_value()) {
-            return QJsonObject{
-                {QStringLiteral("ok"), false},
-                {QStringLiteral("error"), QStringLiteral("POSITION_UNAVAILABLE")},
-                {QStringLiteral("message"), QStringLiteral("No position fix available.")},
-            };
-        }
+    if (status == QLatin1StringView("unavailable")) {
         return QJsonObject{
-            {QStringLiteral("ok"), true},
-            {QStringLiteral("latitude"), pos->latitude},
-            {QStringLiteral("longitude"), pos->longitude},
-            {QStringLiteral("altitude"), pos->altitude},
-            {QStringLiteral("accuracy"), pos->horizontalAccuracy},
-            {QStringLiteral("timestampMs"), static_cast<double>(pos->timestampMs)},
+            {QStringLiteral("error"), QStringLiteral("unavailable")},
         };
     }
+
+    const bool enableHighAccuracy = payload.value(QStringLiteral("enableHighAccuracy")).toBool(false);
+    const double timeoutMs = payload.value(QStringLiteral("timeoutMs")).toDouble(10000.0);
+    if (!std::isfinite(timeoutMs) || timeoutMs < 0.0) {
+        return QJsonObject{
+            {QStringLiteral("error"), QStringLiteral("INVALID_PAYLOAD")},
+            {QStringLiteral("message"), QStringLiteral("timeoutMs must be a non-negative finite number.")},
+        };
+    }
+
+    const auto pos = m_provider->currentPosition(enableHighAccuracy, timeoutMs);
+    if (!pos.has_value() || !isValidCoordinate(*pos)) {
+        return QJsonObject{
+            {QStringLiteral("error"), QStringLiteral("unavailable")},
+        };
+    }
+
     return QJsonObject{
-        {QStringLiteral("ok"), false},
-        {QStringLiteral("error"), QStringLiteral("UNSUPPORTED_METHOD")},
-        {QStringLiteral("message"), QStringLiteral("Unknown location method '%1'.").arg(method)},
+        {QStringLiteral("latitude"), pos->latitude},
+        {QStringLiteral("longitude"), pos->longitude},
+        {QStringLiteral("accuracy"), pos->accuracy},
+        {QStringLiteral("timestamp"), pos->timestamp},
     };
 }
 

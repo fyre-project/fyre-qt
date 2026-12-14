@@ -1,6 +1,9 @@
 #include "fyre/qt/fyre_store.h"
 
 #include "fyre/qt/fyre_diagnostics.h"
+#include "fyre/qt/fyre_image_loader.h"
+
+#include <fyre/bridge/url_sanitizer.hpp>
 
 #include <QLocale>
 #include <QSet>
@@ -8,42 +11,109 @@
 
 #include <algorithm>
 #include <cmath>
-#include <stack>
 
 namespace fyre::qt {
 
 namespace {
 
-using fyre::bridge::ClearStylesOp;
-using fyre::bridge::CreateNodeOp;
-using fyre::bridge::Diagnostic;
-using fyre::bridge::DiagnosticSeverity;
-using fyre::bridge::InsertChildOp;
+using fyre::bridge::CommitApplyResult;
+using fyre::bridge::ControlState;
+using fyre::bridge::ControlStateSchema;
 using fyre::bridge::kInvalidNodeId;
 using fyre::bridge::NodeId;
 using fyre::bridge::NodeKind;
-using fyre::bridge::RemoveAttributeOp;
-using fyre::bridge::RemoveNodeOp;
 using fyre::bridge::RenderCommit;
 using fyre::bridge::RenderOp;
-using fyre::bridge::ReplaceRootOp;
-using fyre::bridge::ScrollIntoViewOp;
-using fyre::bridge::ScrollToOp;
-using fyre::bridge::SetAttributeOp;
-using fyre::bridge::SetControlStateOp;
-using fyre::bridge::SetFocusOp;
-using fyre::bridge::SetInteractionStatesOp;
-using fyre::bridge::SetInternedStylesOp;
-using fyre::bridge::SetResolvedStylesOp;
-using fyre::bridge::SetTextOp;
+using fyre::bridge::ScrollAnchor;
 using fyre::bridge::SubtreeNode;
+using fyre::bridge::UrlContext;
+
+QString scrollAnchorToWireString(ScrollAnchor anchor) {
+    switch (anchor) {
+    case ScrollAnchor::Top: return QStringLiteral("top");
+    case ScrollAnchor::Center: return QStringLiteral("center");
+    case ScrollAnchor::Bottom: return QStringLiteral("bottom");
+    case ScrollAnchor::Leading: return QStringLiteral("leading");
+    case ScrollAnchor::Trailing: return QStringLiteral("trailing");
+    case ScrollAnchor::Nearest: return QStringLiteral("nearest");
+    }
+    return QStringLiteral("nearest");
+}
+
+QString nodeKindToWireString(NodeKind kind) {
+    return kind == NodeKind::Text ? QStringLiteral("text") : QStringLiteral("element");
+}
+
+QVariantMap controlStateToVariantMap(const ControlState& cs) {
+    QVariantMap m;
+    switch (cs.tag) {
+    case ControlStateSchema::None:
+        return {};
+    case ControlStateSchema::Text:
+        m.insert(QStringLiteral("tag"), QStringLiteral("text"));
+        m.insert(QStringLiteral("text"), toQString(cs.textValue));
+        if (cs.selectionStart.has_value()) {
+            m.insert(QStringLiteral("selectionStart"), *cs.selectionStart);
+        }
+        if (cs.selectionEnd.has_value()) {
+            m.insert(QStringLiteral("selectionEnd"), *cs.selectionEnd);
+        }
+        break;
+    case ControlStateSchema::Checked:
+        m.insert(QStringLiteral("tag"), QStringLiteral("checked"));
+        m.insert(QStringLiteral("checked"), cs.checkedValue);
+        break;
+    case ControlStateSchema::Selection: {
+        m.insert(QStringLiteral("tag"), QStringLiteral("selection"));
+        QStringList vals;
+        vals.reserve(static_cast<qsizetype>(cs.listValues.size()));
+        for (const auto& s : cs.listValues) {
+            vals.append(toQString(s));
+        }
+        m.insert(QStringLiteral("values"), vals);
+        m.insert(QStringLiteral("selected"), vals.isEmpty() ? QString{} : vals.first());
+        break;
+    }
+    case ControlStateSchema::Numeric:
+        m.insert(QStringLiteral("tag"), QStringLiteral("numeric"));
+        m.insert(QStringLiteral("value"), std::isfinite(cs.numericValue) ? cs.numericValue : 0.0);
+        if (cs.numericMin.has_value() && std::isfinite(*cs.numericMin)) {
+            m.insert(QStringLiteral("min"), *cs.numericMin);
+        }
+        if (cs.numericMax.has_value() && std::isfinite(*cs.numericMax)) {
+            m.insert(QStringLiteral("max"), *cs.numericMax);
+        }
+        if (cs.numericStep.has_value() && std::isfinite(*cs.numericStep)) {
+            m.insert(QStringLiteral("step"), *cs.numericStep);
+        }
+        break;
+    case ControlStateSchema::Date:
+        m.insert(QStringLiteral("tag"), QStringLiteral("date"));
+        m.insert(QStringLiteral("date"), toQString(cs.textValue));
+        break;
+    case ControlStateSchema::MultiDate: {
+        m.insert(QStringLiteral("tag"), QStringLiteral("multiDate"));
+        QStringList vals;
+        vals.reserve(static_cast<qsizetype>(cs.listValues.size()));
+        for (const auto& s : cs.listValues) {
+            vals.append(toQString(s));
+        }
+        m.insert(QStringLiteral("dates"), vals);
+        break;
+    }
+    case ControlStateSchema::Color:
+        m.insert(QStringLiteral("tag"), QStringLiteral("color"));
+        m.insert(QStringLiteral("color"), toQString(cs.textValue));
+        break;
+    }
+    return m;
+}
 
 QString formatDisplayValue(const QString& rawText, const QMap<QString, QString>& attrs) {
     const QString fmt = attrs.value(QStringLiteral("format")).trimmed().toLower();
     if (fmt.isEmpty()) {
         return rawText;
     }
-
     if (fmt == QLatin1StringView("uppercase")) {
         return rawText.toUpper();
     }
@@ -111,49 +181,218 @@ QString formatDisplayValue(const QString& rawText, const QMap<QString, QString>&
 }
 
 QString resolveContextText(QStringView contextKey, const LifecycleContext& ctx) {
+    fyre::bridge::LifecycleContextValues bridgeCtx;
+    if (!ctx.errorMessage.isEmpty()) {
+        bridgeCtx.errorMessage = toStdString(ctx.errorMessage);
+    }
+    if (ctx.statusCode > 0) {
+        bridgeCtx.statusCode = ctx.statusCode;
+    }
+    if (!ctx.failedURL.isEmpty()) {
+        bridgeCtx.failedUrl = toStdString(ctx.failedURL);
+    }
     const QString key = contextKey.trimmed().toString();
     if (key == QLatin1StringView("errorMessage")) {
-        return ctx.errorMessage.isEmpty() ? QStringLiteral("Unexpected error.") : ctx.errorMessage;
+        return toQString(fyre::bridge::LifecycleTemplateStore::resolveContextText(
+            "errorMessage", "Unexpected error.", bridgeCtx));
     }
     if (key == QLatin1StringView("statusCode")) {
-        return ctx.statusCode > 0 ? QString::number(ctx.statusCode) : QStringLiteral("0");
+        return toQString(fyre::bridge::LifecycleTemplateStore::resolveContextText(
+            "statusCode", "0", bridgeCtx));
     }
     if (key == QLatin1StringView("failedURL")) {
-        return ctx.failedURL.isEmpty() ? QStringLiteral("/") : ctx.failedURL;
+        return toQString(fyre::bridge::LifecycleTemplateStore::resolveContextText(
+            "failedURL", "/", bridgeCtx));
     }
     return {};
 }
 
-bool isUnsafeAttributeUrl(const QString& raw) {
-    const QString trimmed = raw.trimmed();
+bool isSafeUrlAttributeForNode(const FyreNode& node, const QString& attrKey, const QString& rawValue) {
+    const QString trimmed = rawValue.trimmed();
     if (trimmed.isEmpty()) {
-        return false;
+        return true;
     }
-    QString stripped;
-    stripped.reserve(trimmed.size());
-    for (QChar ch : trimmed) {
-        if (ch.unicode() >= 0x20 && !ch.isSpace()) {
-            stripped.append(ch.toLower());
-        }
+
+    if (node.canonicalTag == QLatin1StringView("Image")
+        || node.canonicalTag == QLatin1StringView("AsyncImage")) {
+        return FyreImageLoader::isAllowedImageUrl(trimmed);
     }
-    return stripped.startsWith(QLatin1StringView("javascript:"))
-        || stripped.startsWith(QLatin1StringView("vbscript:"))
-        || stripped.startsWith(QLatin1StringView("file://"));
+
+    if (node.canonicalTag == QLatin1StringView("FontFace") && attrKey == QLatin1StringView("src")) {
+        return FyreFontRegistry::isAllowedFontSourceUrl(trimmed);
+    }
+
+    if (node.canonicalTag == QLatin1StringView("Link")
+        || node.canonicalTag == QLatin1StringView("NavigationLink")) {
+        return fyre::bridge::sanitizeUrl(toStdString(trimmed), UrlContext::Link).has_value();
+    }
+
+    return fyre::bridge::sanitizeUrl(toStdString(trimmed), UrlContext::Navigation).has_value();
 }
 
 } // namespace
+
+// ============================================================================
+// FyreScrollCommand
+// ============================================================================
 
 QVariantMap FyreScrollCommand::toVariantMap() const {
     return QVariantMap{
         {QStringLiteral("sequence"), QVariant::fromValue(static_cast<qulonglong>(sequence))},
         {QStringLiteral("kind"), kind == Kind::ScrollTo ? QStringLiteral("scrollTo") : QStringLiteral("scrollIntoView")},
-        {QStringLiteral("nodeId"), QVariant::fromValue(static_cast<qulonglong>(nodeId))},
+        {QStringLiteral("nodeId"), nodeIdToString(nodeId)},
         {QStringLiteral("x"), x},
         {QStringLiteral("y"), y},
-        {QStringLiteral("anchor"), fyre::bridge::toWireString(anchor)},
+        {QStringLiteral("anchor"), scrollAnchorToWireString(anchor)},
         {QStringLiteral("animated"), animated},
     };
 }
+
+// ============================================================================
+// FyreChildListModel
+// ============================================================================
+
+FyreChildListModel::FyreChildListModel(QObject* parent)
+    : QAbstractListModel(parent) {}
+
+int FyreChildListModel::rowCount(const QModelIndex& parent) const {
+    if (parent.isValid()) {
+        return 0;
+    }
+    return static_cast<int>(m_childIds.size());
+}
+
+QVariant FyreChildListModel::data(const QModelIndex& index, int role) const {
+    if (!index.isValid() || index.row() < 0 || index.row() >= m_childIds.size()) {
+        return {};
+    }
+    if (role == NodeIdRole || role == Qt::DisplayRole) {
+        return nodeIdToString(m_childIds[index.row()]);
+    }
+    if (role == IsStaticRole) {
+        return false;
+    }
+    if (role == StaticIdxRole) {
+        return -1;
+    }
+    return {};
+}
+
+QHash<int, QByteArray> FyreChildListModel::roleNames() const {
+    return {
+        {NodeIdRole, QByteArrayLiteral("childNodeId")},
+        {IsStaticRole, QByteArrayLiteral("isStatic")},
+        {StaticIdxRole, QByteArrayLiteral("staticIdx")},
+    };
+}
+
+QString FyreChildListModel::idAt(int index) const {
+    if (index < 0 || index >= m_childIds.size()) {
+        return {};
+    }
+    return nodeIdToString(m_childIds[index]);
+}
+
+void FyreChildListModel::syncChildren(const QVector<NodeId>& nextIds) {
+    if (m_childIds == nextIds) {
+        return;
+    }
+
+    const qsizetype oldN = m_childIds.size();
+    const qsizetype newN = nextIds.size();
+
+    // Common prefix
+    qsizetype prefix = 0;
+    while (prefix < oldN && prefix < newN && m_childIds[prefix] == nextIds[prefix]) {
+        ++prefix;
+    }
+
+    // Common suffix
+    qsizetype oldEnd = oldN;
+    qsizetype newEnd = newN;
+    while (oldEnd > prefix && newEnd > prefix && m_childIds[oldEnd - 1] == nextIds[newEnd - 1]) {
+        --oldEnd;
+        --newEnd;
+    }
+
+    const qsizetype removeCount = oldEnd - prefix;
+    const qsizetype insertCount = newEnd - prefix;
+
+    if (removeCount == 0 && insertCount > 0) {
+        beginInsertRows(QModelIndex(), static_cast<int>(prefix), static_cast<int>(prefix + insertCount - 1));
+        m_childIds = nextIds;
+        endInsertRows();
+        emit countChanged();
+        return;
+    }
+
+    if (insertCount == 0 && removeCount > 0) {
+        beginRemoveRows(QModelIndex(), static_cast<int>(prefix), static_cast<int>(prefix + removeCount - 1));
+        m_childIds = nextIds;
+        endRemoveRows();
+        emit countChanged();
+        return;
+    }
+
+    if (removeCount == insertCount && removeCount <= 8) {
+        for (qsizetype i = prefix; i < oldEnd; ++i) {
+            m_childIds[i] = nextIds[i];
+        }
+        emit dataChanged(index(static_cast<int>(prefix)), index(static_cast<int>(oldEnd - 1)), {NodeIdRole});
+        return;
+    }
+
+    beginResetModel();
+    m_childIds = nextIds;
+    endResetModel();
+    emit countChanged();
+}
+
+void FyreChildListModel::clear() {
+    if (m_childIds.isEmpty()) {
+        return;
+    }
+    beginResetModel();
+    m_childIds.clear();
+    endResetModel();
+    emit countChanged();
+}
+
+// ============================================================================
+// FyreNodeProxy
+// ============================================================================
+
+FyreNodeProxy::FyreNodeProxy(
+    NodeId id,
+    DataResolver resolver,
+    QObject* parent)
+    : QObject(parent)
+    , m_nodeId(id)
+    , m_nodeIdStr(nodeIdToString(id))
+    , m_resolver(std::move(resolver))
+    , m_childrenModel(new FyreChildListModel(this)) {}
+
+QVariantMap FyreNodeProxy::data() const {
+    if (m_dataDirty) {
+        m_cachedData = m_resolver ? m_resolver(m_nodeId) : QVariantMap{};
+        m_dataDirty = false;
+    }
+    return m_cachedData;
+}
+
+void FyreNodeProxy::syncChildren(const QVector<NodeId>& childIds) {
+    m_childrenModel->syncChildren(childIds);
+}
+
+void FyreNodeProxy::invalidate() {
+    m_dataDirty = true;
+    ++m_revision;
+    emit dataChanged();
+}
+
+// ============================================================================
+// FyreStore
+// ============================================================================
 
 FyreStore::FyreStore(FyreElementRegistry* registry)
     : m_registry(registry) {}
@@ -170,25 +409,21 @@ QString FyreStore::resolveCanonicalTag(QStringView tag, bool* wasCasingTypo, boo
     return FyreElementRegistry::shared().resolveCanonicalTag(tag, wasCasingTypo, wasUnknown);
 }
 
-void FyreStore::clear() {
-    m_rootId.reset();
-    m_focusedNodeId.reset();
+void FyreStore::clear(fyre::bridge::GeometrySnapshot* geometry) {
+    m_bridgeStore.clear(geometry);
     m_nodesById.clear();
-    m_styleTable.clear();
-    m_revision = 0;
-    m_scrollCommands.clear();
-    m_title.clear();
-    m_meta.clear();
-    m_fontFaces.clear();
-    m_commitDiagnostics.clear();
+    m_nodeDiagnostics.clear();
     m_runtimeDiagnostics.clear();
     m_diagnostics.clear();
+    m_scrollCommands.clear();
+    m_title.clear();
 }
 
 void FyreStore::shrinkIfNeeded() {
+    m_bridgeStore.shrinkIfNeeded();
     m_nodesById.squeeze();
+    m_nodeDiagnostics.squeeze();
     m_scrollCommands.squeeze();
-    m_commitDiagnostics.squeeze();
     m_runtimeDiagnostics.squeeze();
     m_diagnostics.squeeze();
 }
@@ -206,62 +441,20 @@ void FyreStore::appendRuntimeDiagnostic(const Diagnostic& diag) {
     FyreDiagnostics::shared().emitDiagnostic(diag);
 }
 
-void FyreStore::insertSubtreeIterative(const SubtreeNode& subtree, NodeId parentId) {
-    struct Entry {
-        const SubtreeNode* src;
-        NodeId parent;
-    };
-    QVector<Entry> stack;
-    stack.append(Entry{&subtree, parentId});
-
-    while (!stack.isEmpty()) {
-        const Entry cur = stack.back();
-        stack.pop_back();
-
-        FyreNode node;
-        node.id = cur.src->id;
-        node.parentId = cur.parent;
-        node.kind = cur.src->kind;
-        node.tag = cur.src->tag;
-        node.text = cur.src->text;
-        node.attributes = cur.src->attributes;
-        node.controlState = cur.src->controlState;
-        node.interactionStates = cur.src->interactionStates;
-        node.children.reserve(cur.src->children.size());
-
-        for (const SubtreeNode& child : cur.src->children) {
-            node.children.append(child.id);
-        }
-
-        m_nodesById.insert(node.id, std::move(node));
-
-        for (qsizetype i = cur.src->children.size(); i > 0; --i) {
-            stack.append(Entry{&cur.src->children[i - 1], cur.src->id});
+uint64_t FyreStore::recordLocalControlEdit(NodeId nodeId, ControlState draftState) {
+    const uint64_t rev = m_bridgeStore.recordLocalControlEdit(nodeId, std::move(draftState));
+    if (rev != 0) {
+        if (auto it = m_nodesById.find(nodeId); it != m_nodesById.end()) {
+            if (const auto* bn = m_bridgeStore.findNode(nodeId)) {
+                it->controlState = bn->displayedControlState();
+            }
         }
     }
+    return rev;
 }
 
-void FyreStore::removeSubtreeIterative(NodeId nodeId, QVector<NodeId>* outRemovedNodeIds) {
-    QVector<NodeId> stack;
-    stack.append(nodeId);
-    while (!stack.isEmpty()) {
-        const NodeId curId = stack.back();
-        stack.pop_back();
-        const auto it = m_nodesById.find(curId);
-        if (it == m_nodesById.end()) {
-            continue;
-        }
-        for (NodeId childId : it->children) {
-            stack.append(childId);
-        }
-        if (m_focusedNodeId.has_value() && *m_focusedNodeId == curId) {
-            m_focusedNodeId.reset();
-        }
-        if (outRemovedNodeIds != nullptr) {
-            outRemovedNodeIds->append(curId);
-        }
-        m_nodesById.erase(it);
-    }
+void FyreStore::setImeComposing(NodeId nodeId, bool composing) noexcept {
+    m_bridgeStore.setImeComposing(nodeId, composing);
 }
 
 void FyreStore::sanitizeNodeAttributes(FyreNode& node, QVector<Diagnostic>& outDiagnostics) const {
@@ -294,7 +487,6 @@ void FyreStore::sanitizeNodeAttributes(FyreNode& node, QVector<Diagnostic>& outD
         QStringLiteral("destination"),
     };
 
-    // Only enforce numeric check on `value` for numeric controls/indicators, NOT TextField/DatePicker/ColorPicker!
     const bool valueIsNumericControl =
         node.canonicalTag == QLatin1StringView("Slider")
         || node.canonicalTag == QLatin1StringView("SpinBox")
@@ -304,6 +496,9 @@ void FyreStore::sanitizeNodeAttributes(FyreNode& node, QVector<Diagnostic>& outD
         || node.canonicalTag == QLatin1StringView("AnimatedCounter");
 
     for (const QString& key : kNonNegativeAttrs) {
+        if ((key == QLatin1StringView("step") || key == QLatin1StringView("stepSize")) && !valueIsNumericControl) {
+            continue;
+        }
         auto it = node.attributes.find(key);
         if (it == node.attributes.end() || it->trimmed().isEmpty()) {
             continue;
@@ -362,14 +557,14 @@ void FyreStore::sanitizeNodeAttributes(FyreNode& node, QVector<Diagnostic>& outD
 
     for (const QString& key : kUrlAttrs) {
         auto it = node.attributes.find(key);
-        if (it == node.attributes.end()) {
+        if (it == node.attributes.end() || it->trimmed().isEmpty()) {
             continue;
         }
-        if (isUnsafeAttributeUrl(*it)) {
+        if (!isSafeUrlAttributeForNode(node, key, *it)) {
             const Diagnostic d{
                 DiagnosticSeverity::Warning,
                 QString(DiagnosticCodes::kAttributeSanitized),
-                QStringLiteral("Blocked unsafe URL scheme in attribute %1=\"%2\" on <%3>.")
+                QStringLiteral("Blocked unsafe URL in attribute %1=\"%2\" on <%3>.")
                     .arg(key, *it, node.tag),
                 node.id,
             };
@@ -380,213 +575,121 @@ void FyreStore::sanitizeNodeAttributes(FyreNode& node, QVector<Diagnostic>& outD
     }
 }
 
-bool FyreStore::applyCommit(const RenderCommit& commit, QVector<NodeId>* outRemovedNodeIds) {
-    bool topologyChanged = false;
-    bool sawReplaceRoot = false;
-
-    m_revision = commit.revision;
-    m_styleTable = commit.styleTable;
-    m_title = commit.title;
-    m_meta = commit.meta;
-    m_fontFaces = commit.fontFaces;
-
-    QVector<Diagnostic> opDiagnostics;
-
-    for (const RenderOp& op : commit.ops) {
-        op.visit([&](const auto& payload) {
-            using T = std::decay_t<decltype(payload)>;
-            if constexpr (std::is_same_v<T, ReplaceRootOp>) {
-                m_nodesById.clear();
-                m_focusedNodeId.reset();
-                m_runtimeDiagnostics.clear();
-                insertSubtreeIterative(payload.root, kInvalidNodeId);
-                m_rootId = payload.root.id;
-                topologyChanged = true;
-                sawReplaceRoot = true;
-            } else if constexpr (std::is_same_v<T, CreateNodeOp>) {
-                if (payload.node.id != kInvalidNodeId) {
-                    insertSubtreeIterative(payload.node, kInvalidNodeId);
-                    topologyChanged = true;
-                }
-            } else if constexpr (std::is_same_v<T, InsertChildOp>) {
-                auto parentIt = m_nodesById.find(payload.parentId);
-                if (parentIt == m_nodesById.end()) {
-                    opDiagnostics.append(Diagnostic{
-                        DiagnosticSeverity::Warning,
-                        QStringLiteral("QT_STORE_MISSING_PARENT"),
-                        QStringLiteral("InsertChild ignored: parent node %1 not found.").arg(payload.parentId),
-                        payload.parentId,
-                    });
-                    return;
-                }
-
-                NodeId insertedChildId = payload.childId;
-                if (payload.node.has_value()) {
-                    insertedChildId = payload.node->id;
-                    insertSubtreeIterative(*payload.node, payload.parentId);
-                    parentIt = m_nodesById.find(payload.parentId);
-                } else {
-                    auto childIt = m_nodesById.find(insertedChildId);
-                    if (childIt == m_nodesById.end()) {
-                        opDiagnostics.append(Diagnostic{
-                            DiagnosticSeverity::Warning,
-                            QStringLiteral("QT_STORE_MISSING_CHILD"),
-                            QStringLiteral("InsertChild ignored: child node %1 not found.").arg(insertedChildId),
-                            insertedChildId,
-                        });
-                        return;
-                    }
-                    const NodeId oldParentId = childIt->parentId;
-                    if (oldParentId != kInvalidNodeId) {
-                        if (auto oldP = m_nodesById.find(oldParentId); oldP != m_nodesById.end()) {
-                            oldP->children.removeAll(insertedChildId);
-                        }
-                    }
-                    childIt->parentId = payload.parentId;
-                    parentIt = m_nodesById.find(payload.parentId);
-                }
-
-                if (parentIt != m_nodesById.end()) {
-                    parentIt->children.removeAll(insertedChildId);
-                    if (payload.index < 0 || payload.index >= parentIt->children.size()) {
-                        parentIt->children.append(insertedChildId);
-                    } else {
-                        parentIt->children.insert(payload.index, insertedChildId);
-                    }
-                    topologyChanged = true;
-                }
-            } else if constexpr (std::is_same_v<T, RemoveNodeOp>) {
-                auto it = m_nodesById.find(payload.nodeId);
-                if (it == m_nodesById.end()) {
-                    return;
-                }
-                const NodeId parentId = it->parentId;
-                if (parentId != kInvalidNodeId) {
-                    if (auto pIt = m_nodesById.find(parentId); pIt != m_nodesById.end()) {
-                        pIt->children.removeAll(payload.nodeId);
-                    }
-                }
-                if (m_rootId.has_value() && *m_rootId == payload.nodeId) {
-                    m_rootId.reset();
-                }
-                removeSubtreeIterative(payload.nodeId, outRemovedNodeIds);
-                topologyChanged = true;
-            } else if constexpr (std::is_same_v<T, SetAttributeOp>) {
-                if (auto it = m_nodesById.find(payload.nodeId); it != m_nodesById.end()) {
-                    it->attributes.insert(payload.name, payload.value);
-                }
-            } else if constexpr (std::is_same_v<T, RemoveAttributeOp>) {
-                if (auto it = m_nodesById.find(payload.nodeId); it != m_nodesById.end()) {
-                    it->attributes.remove(payload.name);
-                }
-            } else if constexpr (std::is_same_v<T, SetTextOp>) {
-                if (auto it = m_nodesById.find(payload.nodeId); it != m_nodesById.end()) {
-                    it->text = payload.text;
-                }
-            } else if constexpr (std::is_same_v<T, SetInternedStylesOp>) {
-                if (auto it = m_nodesById.find(payload.nodeId); it != m_nodesById.end()) {
-                    it->styleIds = payload.styleIds;
-                    it->styleStatements.clear();
-                    it->styleStatements.reserve(payload.styleIds.size());
-                    it->hasInternedStyles = true;
-                    for (quint32 sid : payload.styleIds) {
-                        if (static_cast<qsizetype>(sid) < commit.styleTable.size()) {
-                            it->styleStatements.append(commit.styleTable[static_cast<qsizetype>(sid)]);
-                        } else {
-                            opDiagnostics.append(Diagnostic{
-                                DiagnosticSeverity::Warning,
-                                QString(DiagnosticCodes::kModifierSyntaxOrBudget),
-                                QStringLiteral("Style ID %1 out of range (styleTable size %2).")
-                                    .arg(sid)
-                                    .arg(commit.styleTable.size()),
-                                payload.nodeId,
-                            });
-                        }
-                    }
-                }
-            } else if constexpr (std::is_same_v<T, ClearStylesOp>) {
-                if (auto it = m_nodesById.find(payload.nodeId); it != m_nodesById.end()) {
-                    it->styleIds.clear();
-                    it->styleStatements.clear();
-                    it->hasInternedStyles = true;
-                    it->resolvedStyle = FyreQtStyle{};
-                }
-            } else if constexpr (std::is_same_v<T, SetControlStateOp>) {
-                if (auto it = m_nodesById.find(payload.nodeId); it != m_nodesById.end()) {
-                    it->controlState = payload.state;
-                    if (const auto txt = payload.state.textValue(); txt.has_value()) {
-                        it->attributes.insert(QStringLiteral("value"), *txt);
-                    } else if (const auto b = payload.state.boolValue(); b.has_value()) {
-                        it->attributes.insert(QStringLiteral("checked"), *b ? QStringLiteral("true") : QStringLiteral("false"));
-                    } else if (const auto num = payload.state.numberValue(); num.has_value() && std::isfinite(*num)) {
-                        it->attributes.insert(QStringLiteral("value"), QString::number(*num));
-                    } else if (const auto sel = payload.state.selectionValue(); sel.has_value() && !sel->selectedValues.isEmpty()) {
-                        it->attributes.insert(QStringLiteral("selection"), sel->selectedValues.first());
-                        it->attributes.insert(QStringLiteral("value"), sel->selectedValues.first());
-                    } else if (const auto dt = payload.state.dateValue(); dt.has_value()) {
-                        it->attributes.insert(QStringLiteral("value"), *dt);
-                    } else if (const auto col = payload.state.colorValue(); col.has_value()) {
-                        it->attributes.insert(QStringLiteral("value"), *col);
-                    }
-                }
-            } else if constexpr (std::is_same_v<T, SetFocusOp>) {
-                m_focusedNodeId = payload.nodeId;
-            } else if constexpr (std::is_same_v<T, SetInteractionStatesOp>) {
-                if (auto it = m_nodesById.find(payload.nodeId); it != m_nodesById.end()) {
-                    it->interactionStates = payload.states;
-                }
-            } else if constexpr (std::is_same_v<T, ScrollToOp>) {
-                FyreScrollCommand cmd;
-                cmd.sequence = ++m_scrollSeq;
-                cmd.kind = FyreScrollCommand::Kind::ScrollTo;
-                cmd.nodeId = payload.nodeId;
-                cmd.x = std::isfinite(payload.x) ? payload.x : 0.0;
-                cmd.y = std::isfinite(payload.y) ? payload.y : 0.0;
-                cmd.animated = payload.animated;
-                m_scrollCommands.append(cmd);
-            } else if constexpr (std::is_same_v<T, ScrollIntoViewOp>) {
-                FyreScrollCommand cmd;
-                cmd.sequence = ++m_scrollSeq;
-                cmd.kind = FyreScrollCommand::Kind::ScrollIntoView;
-                cmd.nodeId = payload.nodeId;
-                cmd.anchor = payload.anchor;
-                cmd.animated = payload.animated;
-                m_scrollCommands.append(cmd);
-            } else if constexpr (std::is_same_v<T, SetResolvedStylesOp>) {
-                if (auto it = m_nodesById.find(payload.nodeId); it != m_nodesById.end()) {
-                    it->styleIds.clear();
-                    it->hasInternedStyles = true;
-                    if (payload.statements.has_value()) {
-                        it->styleStatements = *payload.statements;
-                    } else {
-                        it->styleStatements.clear();
-                        it->resolvedStyle = FyreQtStyle{};
-                    }
-                }
-            }
-        });
+void FyreStore::deriveNodeFromBridge(NodeId id) {
+    const fyre::bridge::FyreNode* bn = m_bridgeStore.findNode(id);
+    if (bn == nullptr) {
+        m_nodesById.remove(id);
+        m_nodeDiagnostics.remove(id);
+        return;
     }
 
-    Q_UNUSED(sawReplaceRoot);
-    m_commitDiagnostics = commit.diagnostics;
-    m_commitDiagnostics.append(opDiagnostics);
+    FyreNode node;
+    node.id = bn->id;
+    node.parentId = bn->parentId;
+    node.kind = bn->kind;
+    node.tag = toQString(bn->tagName);
+    node.text = toQString(bn->textValue);
+    node.controlState = bn->displayedControlState();
+    node.interactionStates = bn->interactionStates;
+    node.children.reserve(static_cast<qsizetype>(bn->childIds.size()));
+    for (NodeId cid : bn->childIds) {
+        node.children.append(cid);
+    }
+    for (const auto& [k, v] : bn->attributes) {
+        node.attributes.insert(toQString(k), toQString(v));
+    }
 
-    revalidateLiveTreeDiagnostics();
-    return topologyChanged;
-}
-
-void FyreStore::revalidateLiveTreeDiagnostics() {
-    m_diagnostics = m_commitDiagnostics;
-    m_diagnostics.append(m_runtimeDiagnostics);
-
+    QVector<Diagnostic> localDiags;
     FyreElementRegistry* registry = elementRegistry();
 
-    // Deterministic iterative pre-order traversal starting from root (safe for deep trees!)
-    QVector<NodeId> order;
-    order.reserve(m_nodesById.size());
-    QSet<NodeId> visited;
+    if (node.kind == NodeKind::Element) {
+        bool casingTypo = false;
+        bool unknown = false;
+        node.canonicalTag = registry->resolveCanonicalTag(node.tag, &casingTypo, &unknown);
+        node.unknownTag = unknown;
 
-    auto walkIterative = [&](NodeId startId) {
+        ElementModifierCategory modCat = ElementModifierCategory::Generic;
+        if (const auto desc = registry->lookup(node.canonicalTag); desc.has_value() && !unknown) {
+            node.builtInKind = desc->builtInKind;
+            node.qmlUrl = desc->qmlUrl.toString();
+            node.isBlockElement = desc->isBlockElement;
+            node.isTextWrapping = desc->isTextWrapping;
+            modCat = desc->modifierCategory;
+        } else {
+            node.builtInKind.clear();
+            node.qmlUrl.clear();
+            node.isBlockElement = true;
+            node.isTextWrapping = false;
+        }
+
+        if (casingTypo) {
+            const Diagnostic d{
+                DiagnosticSeverity::Warning,
+                QString(DiagnosticCodes::kCasingTypo),
+                QStringLiteral("Tag '<%1>' has non-canonical casing. Did you mean '<%2>'?")
+                    .arg(node.tag, node.canonicalTag),
+                node.id,
+            };
+            localDiags.append(d);
+            FyreDiagnostics::shared().emitDiagnostic(d);
+        } else if (unknown) {
+            const Diagnostic d{
+                DiagnosticSeverity::Warning,
+                QString(DiagnosticCodes::kUnknownTag),
+                QStringLiteral("Unregistered Qt Quick VML tag '<%1>' isolated safely.").arg(node.tag),
+                node.id,
+            };
+            localDiags.append(d);
+            FyreDiagnostics::shared().emitDiagnostic(d);
+        }
+
+        sanitizeNodeAttributes(node, localDiags);
+
+        if (bn->resolvedStyleStatements.has_value()) {
+            node.hasResolvedStyles = true;
+            node.styleStatements.reserve(static_cast<qsizetype>(bn->resolvedStyleStatements->size()));
+            for (const auto& st : *bn->resolvedStyleStatements) {
+                node.styleStatements.append(toQString(st));
+            }
+            node.resolvedStyle = FyreQtStyleParser::resolveStyle(
+                node.styleStatements,
+                node.id,
+                &localDiags,
+                modCat,
+                &node.attributes);
+        } else if (const auto styleIt = node.attributes.constFind(QStringLiteral("style"));
+                   styleIt != node.attributes.cend() && !styleIt.value().trimmed().isEmpty()) {
+            node.resolvedStyle = FyreQtStyleParser::resolveStyleString(
+                styleIt.value(),
+                node.id,
+                &localDiags,
+                modCat,
+                &node.attributes);
+        } else {
+            node.resolvedStyle = FyreQtStyle{};
+        }
+    } else {
+        node.isBlockElement = false;
+        node.isTextWrapping = true;
+        node.unknownTag = false;
+    }
+
+    if (localDiags.isEmpty()) {
+        m_nodeDiagnostics.remove(id);
+    } else {
+        m_nodeDiagnostics.insert(id, std::move(localDiags));
+    }
+    m_nodesById.insert(id, std::move(node));
+}
+
+void FyreStore::rebuildAllDerivedNodes() {
+    m_nodesById.clear();
+    m_nodeDiagnostics.clear();
+    m_nodesById.reserve(static_cast<qsizetype>(m_bridgeStore.nodeCount()));
+
+    // Iterative pre-order walk from root (safe for 2,000+ deep trees)
+    QSet<NodeId> visited;
+    auto walk = [&](NodeId startId) {
         QVector<NodeId> stack;
         stack.append(startId);
         while (!stack.isEmpty()) {
@@ -595,110 +698,166 @@ void FyreStore::revalidateLiveTreeDiagnostics() {
             if (visited.contains(id)) {
                 continue;
             }
-            const auto it = m_nodesById.constFind(id);
-            if (it == m_nodesById.cend()) {
+            const auto* bn = m_bridgeStore.findNode(id);
+            if (bn == nullptr) {
                 continue;
             }
             visited.insert(id);
-            order.append(id);
-            for (qsizetype i = it->children.size(); i > 0; --i) {
-                stack.append(it->children[i - 1]);
+            deriveNodeFromBridge(id);
+            for (size_t i = bn->childIds.size(); i > 0; --i) {
+                stack.append(bn->childIds[i - 1]);
             }
         }
     };
 
-    if (m_rootId.has_value()) {
-        walkIterative(*m_rootId);
+    if (m_bridgeStore.rootId().has_value()) {
+        walk(*m_bridgeStore.rootId());
     }
-
-    QVector<NodeId> detachedIds;
-    for (auto it = m_nodesById.cbegin(); it != m_nodesById.cend(); ++it) {
-        if (!visited.contains(it.key())) {
-            detachedIds.append(it.key());
+    for (const auto& [id, _] : m_bridgeStore.nodes()) {
+        if (!visited.contains(id)) {
+            walk(id);
         }
     }
-    std::sort(detachedIds.begin(), detachedIds.end());
-    for (NodeId id : detachedIds) {
-        walkIterative(id);
+}
+
+void FyreStore::rebuildAggregatedDiagnostics() {
+    m_diagnostics.clear();
+    m_diagnostics.append(m_runtimeDiagnostics);
+    for (auto it = m_nodeDiagnostics.cbegin(); it != m_nodeDiagnostics.cend(); ++it) {
+        m_diagnostics.append(it.value());
+    }
+}
+
+FyreStoreApplyResult FyreStore::applyCommit(
+    const RenderCommit& commit,
+    fyre::bridge::GeometrySnapshot* geometry,
+    bool reducedMotion) {
+    FyreStoreApplyResult out;
+    const auto prevFocus = m_bridgeStore.focusedNodeId();
+
+    out.bridgeResult = m_bridgeStore.applyCommit(commit, geometry, reducedMotion);
+
+    if (!out.bridgeResult.diagnosticCode.empty()) {
+        const Diagnostic d{
+            DiagnosticSeverity::Warning,
+            toQString(out.bridgeResult.diagnosticCode),
+            toQString(out.bridgeResult.diagnosticMessage),
+            std::nullopt,
+        };
+        m_runtimeDiagnostics.append(d);
+        FyreDiagnostics::shared().emitDiagnostic(d);
     }
 
-    for (NodeId id : order) {
-        auto it = m_nodesById.find(id);
-        if (it == m_nodesById.end()) {
-            continue;
+    if (!out.bridgeResult.applied) {
+        rebuildAggregatedDiagnostics();
+        return out;
+    }
+
+    // Record scroll commands
+    for (const auto& sr : out.bridgeResult.scrollRequests) {
+        FyreScrollCommand cmd;
+        cmd.sequence = ++m_scrollSeq;
+        cmd.kind = sr.isIntoView ? FyreScrollCommand::Kind::ScrollIntoView : FyreScrollCommand::Kind::ScrollTo;
+        cmd.nodeId = sr.nodeId;
+        cmd.x = std::isfinite(sr.x) ? sr.x : 0.0;
+        cmd.y = std::isfinite(sr.y) ? sr.y : 0.0;
+        cmd.anchor = sr.anchor;
+        cmd.animated = sr.animated;
+        m_scrollCommands.append(cmd);
+    }
+
+    if (out.bridgeResult.documentReset) {
+        m_runtimeDiagnostics.clear();
+        if (!out.bridgeResult.diagnosticCode.empty()) {
+            m_runtimeDiagnostics.append(Diagnostic{
+                DiagnosticSeverity::Warning,
+                toQString(out.bridgeResult.diagnosticCode),
+                toQString(out.bridgeResult.diagnosticMessage),
+                std::nullopt,
+            });
         }
-        FyreNode& node = it.value();
+        rebuildAllDerivedNodes();
+        rebuildAggregatedDiagnostics();
+        return out;
+    }
 
-        if (node.kind == NodeKind::Element) {
-            bool casingTypo = false;
-            bool unknown = false;
-            node.canonicalTag = registry->resolveCanonicalTag(node.tag, &casingTypo, &unknown);
-            node.unknownTag = unknown;
+    // O(changed_nodes) incremental derivation!
+    QSet<NodeId> toRederive;
+    QSet<NodeId> affected;
+    QSet<NodeId> childListsChanged;
 
-            ElementModifierCategory modCat = ElementModifierCategory::Generic;
-            if (const auto desc = registry->lookup(node.canonicalTag); desc.has_value() && !unknown) {
-                node.builtInKind = desc->builtInKind;
-                node.qmlUrl = desc->qmlUrl.toString();
-                node.isBlockElement = desc->isBlockElement;
-                node.isTextWrapping = desc->isTextWrapping;
-                modCat = desc->modifierCategory;
+    for (NodeId rid : out.bridgeResult.removedNodes) {
+        if (const auto it = m_nodesById.constFind(rid); it != m_nodesById.cend() && it->parentId != kInvalidNodeId) {
+            if (m_bridgeStore.findNode(it->parentId) != nullptr) {
+                toRederive.insert(it->parentId);
+                affected.insert(it->parentId);
+                childListsChanged.insert(it->parentId);
+            }
+        }
+        m_nodesById.remove(rid);
+        m_nodeDiagnostics.remove(rid);
+    }
+
+    for (NodeId iid : out.bridgeResult.insertedNodes) {
+        toRederive.insert(iid);
+        affected.insert(iid);
+        if (const auto* bn = m_bridgeStore.findNode(iid); bn != nullptr && bn->parentId != kInvalidNodeId) {
+            toRederive.insert(bn->parentId);
+            affected.insert(bn->parentId);
+            childListsChanged.insert(bn->parentId);
+        }
+    }
+
+    for (NodeId uid : out.bridgeResult.updatedNodes) {
+        toRederive.insert(uid);
+        affected.insert(uid);
+        if (const auto* bn = m_bridgeStore.findNode(uid)) {
+            // If childIds changed on this node, mark its child list changed
+            if (const auto oldIt = m_nodesById.constFind(uid); oldIt != m_nodesById.cend()) {
+                if (static_cast<size_t>(oldIt->children.size()) != bn->childIds.size()) {
+                    childListsChanged.insert(uid);
+                } else {
+                    for (size_t i = 0; i < bn->childIds.size(); ++i) {
+                        if (oldIt->children[static_cast<qsizetype>(i)] != bn->childIds[i]) {
+                            childListsChanged.insert(uid);
+                            break;
+                        }
+                    }
+                }
             } else {
-                node.builtInKind.clear();
-                node.qmlUrl.clear();
-                node.isBlockElement = true;
-                node.isTextWrapping = false;
+                childListsChanged.insert(uid);
             }
-
-            if (casingTypo) {
-                const Diagnostic d{
-                    DiagnosticSeverity::Warning,
-                    QString(DiagnosticCodes::kCasingTypo),
-                    QStringLiteral("Tag '<%1>' has non-canonical casing. Did you mean '<%2>'?")
-                        .arg(node.tag, node.canonicalTag),
-                    node.id,
-                };
-                m_diagnostics.append(d);
-                FyreDiagnostics::shared().emitDiagnostic(d);
-            } else if (unknown) {
-                const Diagnostic d{
-                    DiagnosticSeverity::Warning,
-                    QString(DiagnosticCodes::kUnknownTag),
-                    QStringLiteral("Unregistered Qt Quick VML tag '<%1>' isolated safely.").arg(node.tag),
-                    node.id,
-                };
-                m_diagnostics.append(d);
-                FyreDiagnostics::shared().emitDiagnostic(d);
+            // If a Text node changed, also notify its parent Element so parent displayText re-renders!
+            if (bn->kind == NodeKind::Text && bn->parentId != kInvalidNodeId) {
+                affected.insert(bn->parentId);
             }
-
-            sanitizeNodeAttributes(node, m_diagnostics);
-
-            if (node.hasInternedStyles) {
-                node.resolvedStyle = FyreQtStyleParser::resolveStyle(
-                    node.styleStatements,
-                    node.id,
-                    &m_diagnostics,
-                    modCat,
-                    &node.attributes);
-            } else if (const auto styleIt = node.attributes.constFind(QStringLiteral("style"));
-                       styleIt != node.attributes.cend() && !styleIt.value().trimmed().isEmpty()) {
-                node.resolvedStyle = FyreQtStyleParser::resolveStyleString(
-                    styleIt.value(),
-                    node.id,
-                    &m_diagnostics,
-                    modCat,
-                    &node.attributes);
-            } else {
-                node.resolvedStyle = FyreQtStyle{};
-            }
-        } else {
-            node.canonicalTag.clear();
-            node.builtInKind.clear();
-            node.qmlUrl.clear();
-            node.isBlockElement = false;
-            node.isTextWrapping = true;
-            node.unknownTag = false;
         }
     }
+
+    if (out.bridgeResult.focusChanged) {
+        if (prevFocus.has_value() && m_bridgeStore.findNode(*prevFocus) != nullptr) {
+            affected.insert(*prevFocus);
+        }
+        if (m_bridgeStore.focusedNodeId().has_value()) {
+            affected.insert(*m_bridgeStore.focusedNodeId());
+        }
+    }
+
+    for (NodeId id : toRederive) {
+        deriveNodeFromBridge(id);
+    }
+
+    out.affectedNodes.reserve(affected.size());
+    for (NodeId id : affected) {
+        out.affectedNodes.append(id);
+    }
+    out.childListChangedNodes.reserve(childListsChanged.size());
+    for (NodeId id : childListsChanged) {
+        out.childListChangedNodes.append(id);
+    }
+
+    rebuildAggregatedDiagnostics();
+    return out;
 }
 
 const FyreNode* FyreStore::node(NodeId id) const {
@@ -707,13 +866,8 @@ const FyreNode* FyreStore::node(NodeId id) const {
 }
 
 const FyreNode* FyreStore::findByElementId(QStringView htmlId) const {
-    const QString target = htmlId.toString();
-    for (auto it = m_nodesById.cbegin(); it != m_nodesById.cend(); ++it) {
-        if (it->kind == NodeKind::Element && it->attributes.value(QStringLiteral("id")) == target) {
-            return &it.value();
-        }
-    }
-    return nullptr;
+    const auto* bn = m_bridgeStore.findByAttrId(toStdString(htmlId.toString()));
+    return bn != nullptr ? node(bn->id) : nullptr;
 }
 
 QString FyreStore::computeDisplayText(const FyreNode& node, const LifecycleContext& ctx) const {
@@ -777,16 +931,19 @@ QVariantMap FyreStore::serializeNode(
         resolvedFontFamily = fontRegistry->resolveFamily(n->attributes.value(QStringLiteral("fontFamily")), reqWeight, reqStyle);
     }
 
-    // WAI-ARIA metadata resolution from explicit attributes + ElementDefinitionSpec defaultAriaRole
     QString defaultAriaRole;
     if (const auto desc = elementRegistry()->lookup(n->canonicalTag); desc.has_value()) {
-        defaultAriaRole = desc->spec.defaultAriaRole;
+        defaultAriaRole = toQString(desc->spec.defaultAriaRole);
     }
     const QString ariaRole = n->attributes.value(QStringLiteral("role"), defaultAriaRole);
     const QString displayText = computeDisplayText(*n, ctx);
     const QString ariaLabel = n->attributes.value(
         QStringLiteral("aria-label"),
         n->attributes.value(QStringLiteral("alt"), displayText));
+    const bool checkedAria =
+        (n->controlState.tag == ControlStateSchema::Checked && n->controlState.checkedValue)
+        || n->attributes.value(QStringLiteral("aria-checked")).compare(QLatin1StringView("true"), Qt::CaseInsensitive) == 0
+        || n->attributes.value(QStringLiteral("checked")).compare(QLatin1StringView("true"), Qt::CaseInsensitive) == 0;
     const QVariantMap ariaMap{
         {QStringLiteral("role"), ariaRole},
         {QStringLiteral("label"), ariaLabel},
@@ -796,31 +953,30 @@ QVariantMap FyreStore::serializeNode(
         {QStringLiteral("disabled"),
          n->attributes.value(QStringLiteral("aria-disabled")).compare(QLatin1StringView("true"), Qt::CaseInsensitive) == 0
              || n->attributes.value(QStringLiteral("disabled")).compare(QLatin1StringView("true"), Qt::CaseInsensitive) == 0},
-        {QStringLiteral("checked"),
-         n->attributes.value(QStringLiteral("aria-checked")).compare(QLatin1StringView("true"), Qt::CaseInsensitive) == 0
-             || n->attributes.value(QStringLiteral("checked")).compare(QLatin1StringView("true"), Qt::CaseInsensitive) == 0},
+        {QStringLiteral("checked"), checkedAria},
         {QStringLiteral("expanded"),
          n->attributes.value(QStringLiteral("aria-expanded")).compare(QLatin1StringView("true"), Qt::CaseInsensitive) == 0
              || n->attributes.value(QStringLiteral("expanded")).compare(QLatin1StringView("true"), Qt::CaseInsensitive) == 0
              || n->attributes.value(QStringLiteral("isExpanded")).compare(QLatin1StringView("true"), Qt::CaseInsensitive) == 0},
     };
 
-    QVariantList childIds;
+    QStringList childIds;
     QVariantList childrenList;
     childIds.reserve(n->children.size());
     if (includeChildrenRecursive) {
         childrenList.reserve(n->children.size());
     }
     for (NodeId cid : n->children) {
-        childIds.append(QVariant::fromValue(static_cast<qulonglong>(cid)));
+        childIds.append(nodeIdToString(cid));
         if (includeChildrenRecursive) {
             childrenList.append(serializeNode(cid, ctx, fontRegistry, true));
         }
     }
 
     QVariantMap out;
-    out.insert(QStringLiteral("id"), QVariant::fromValue(static_cast<qulonglong>(n->id)));
-    out.insert(QStringLiteral("kind"), fyre::bridge::toWireString(n->kind));
+    // Lossless 64-bit decimal string ID (NEVER JS Number!)
+    out.insert(QStringLiteral("id"), nodeIdToString(n->id));
+    out.insert(QStringLiteral("kind"), nodeKindToWireString(n->kind));
     out.insert(QStringLiteral("tag"), n->tag);
     out.insert(QStringLiteral("canonicalTag"), n->canonicalTag);
     out.insert(QStringLiteral("builtInKind"), n->builtInKind);
@@ -835,9 +991,9 @@ QVariantMap FyreStore::serializeNode(
     out.insert(QStringLiteral("style"), n->resolvedStyle.toVariantMap(resolvedFontFamily));
     out.insert(QStringLiteral("aria"), ariaMap);
     out.insert(QStringLiteral("interactionStates"), static_cast<uint>(n->interactionStates));
-    out.insert(QStringLiteral("isFocused"), m_focusedNodeId.has_value() && *m_focusedNodeId == n->id);
-    if (n->controlState.has_value()) {
-        out.insert(QStringLiteral("controlState"), n->controlState->toVariantMap());
+    out.insert(QStringLiteral("isFocused"), focusedNodeId().has_value() && *focusedNodeId() == n->id);
+    if (n->controlState.tag != ControlStateSchema::None) {
+        out.insert(QStringLiteral("controlState"), controlStateToVariantMap(n->controlState));
     }
     out.insert(QStringLiteral("childIds"), childIds);
     if (includeChildrenRecursive) {
@@ -849,10 +1005,10 @@ QVariantMap FyreStore::serializeNode(
 QVariantMap FyreStore::serializeRoot(
     const LifecycleContext& ctx,
     const FyreFontRegistry* fontRegistry) const {
-    if (!m_rootId.has_value()) {
+    if (!rootId().has_value()) {
         return {};
     }
-    return serializeNode(*m_rootId, ctx, fontRegistry, true);
+    return serializeNode(*rootId(), ctx, fontRegistry, true);
 }
 
 QVariantMap FyreStore::createFrozenSnapshot(
@@ -863,15 +1019,15 @@ QVariantMap FyreStore::createFrozenSnapshot(
     return snap;
 }
 
-QVariantList FyreStore::childIdsVariant(NodeId id) const {
+QStringList FyreStore::childIdsStrings(NodeId id) const {
     const FyreNode* n = node(id);
     if (n == nullptr) {
         return {};
     }
-    QVariantList out;
+    QStringList out;
     out.reserve(n->children.size());
     for (NodeId cid : n->children) {
-        out.append(QVariant::fromValue(static_cast<qulonglong>(cid)));
+        out.append(nodeIdToString(cid));
     }
     return out;
 }
@@ -882,9 +1038,10 @@ QVariantMap FyreStore::serializeSubtreeNode(
     const FyreFontRegistry* fontRegistry) {
     FyreStore temp;
     RenderCommit synthetic;
-    synthetic.revision = 1;
-    synthetic.ops.append(RenderOp::replaceRoot(root));
-    temp.applyCommit(synthetic);
+    synthetic.tabId = 1;
+    synthetic.sequence = 1;
+    synthetic.ops.push_back(RenderOp::resetDocument(root));
+    (void)temp.applyCommit(synthetic);
     return temp.serializeRoot(ctx, fontRegistry);
 }
 

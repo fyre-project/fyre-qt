@@ -2,6 +2,8 @@
 
 #include <QDateTime>
 
+#include <cmath>
+
 #ifdef FYRE_HAS_QT_SENSORS
 #include <QAccelerometer>
 #include <QGyroscope>
@@ -10,6 +12,16 @@
 namespace fyre::motion {
 
 namespace {
+
+bool isValidMotionSnapshot(const MotionSnapshot& s) {
+    return std::isfinite(s.acceleration.x)
+        && std::isfinite(s.acceleration.y)
+        && std::isfinite(s.acceleration.z)
+        && std::isfinite(s.rotationRate.alpha)
+        && std::isfinite(s.rotationRate.beta)
+        && std::isfinite(s.rotationRate.gamma)
+        && std::isfinite(s.timestamp);
+}
 
 class DefaultQtMotionProvider final : public MotionProvider {
 public:
@@ -22,47 +34,34 @@ public:
 #endif
     }
 
-    std::optional<MotionReading> accelerometerReading() override {
+    std::optional<MotionSnapshot> currentMotion() override {
 #ifdef FYRE_HAS_QT_SENSORS
         QAccelerometer accel;
-        if (accel.connectToBackend() && accel.start()) {
+        QGyroscope gyro;
+        const bool hasAccel = accel.connectToBackend() && accel.start();
+        const bool hasGyro = gyro.connectToBackend() && gyro.start();
+        if (!hasAccel && !hasGyro) {
+            return std::nullopt;
+        }
+        MotionSnapshot snap;
+        snap.timestamp = static_cast<double>(QDateTime::currentMSecsSinceEpoch());
+        if (hasAccel) {
             if (auto* r = accel.reading()) {
-                return MotionReading{r->x(), r->y(), r->z(), QDateTime::currentMSecsSinceEpoch()};
+                snap.acceleration = AccelerationSample{r->x(), r->y(), r->z()};
             }
         }
-#endif
-        return std::nullopt;
-    }
-
-    std::optional<MotionReading> gyroscopeReading() override {
-#ifdef FYRE_HAS_QT_SENSORS
-        QGyroscope gyro;
-        if (gyro.connectToBackend() && gyro.start()) {
+        if (hasGyro) {
             if (auto* r = gyro.reading()) {
-                return MotionReading{r->x(), r->y(), r->z(), QDateTime::currentMSecsSinceEpoch()};
+                snap.rotationRate = RotationRateSample{r->x(), r->y(), r->z()};
             }
+        }
+        if (isValidMotionSnapshot(snap)) {
+            return snap;
         }
 #endif
         return std::nullopt;
     }
 };
-
-QJsonObject readingToJson(const std::optional<MotionReading>& reading, const QString& sensorName) {
-    if (!reading.has_value()) {
-        return QJsonObject{
-            {QStringLiteral("ok"), false},
-            {QStringLiteral("error"), QStringLiteral("SENSOR_UNAVAILABLE")},
-            {QStringLiteral("message"), QStringLiteral("No %1 reading available.").arg(sensorName)},
-        };
-    }
-    return QJsonObject{
-        {QStringLiteral("ok"), true},
-        {QStringLiteral("x"), reading->x},
-        {QStringLiteral("y"), reading->y},
-        {QStringLiteral("z"), reading->z},
-        {QStringLiteral("timestampMs"), static_cast<double>(reading->timestampMs)},
-    };
-}
 
 } // namespace
 
@@ -81,23 +80,44 @@ bool QtMotionCapability::hasQtSensorsBackend() {
 }
 
 QJsonObject QtMotionCapability::invoke(const QString& method, const QJsonObject& /*payload*/) {
-    if (method == QLatin1StringView("isAvailable")) {
+    if (method != QLatin1StringView("requestCurrentMotion")) {
         return QJsonObject{
-            {QStringLiteral("ok"), true},
-            {QStringLiteral("available"), m_provider->isAvailable()},
-            {QStringLiteral("backendAvailable"), hasQtSensorsBackend()},
+            {QStringLiteral("error"), QStringLiteral("UNSUPPORTED_METHOD")},
+            {QStringLiteral("message"), QStringLiteral("Unknown motion method '%1'.").arg(method)},
         };
     }
-    if (method == QLatin1StringView("getAccelerometer")) {
-        return readingToJson(m_provider->accelerometerReading(), QStringLiteral("accelerometer"));
+
+    if (m_provider->isPermissionDenied()) {
+        return QJsonObject{
+            {QStringLiteral("error"), QStringLiteral("permission_denied")},
+        };
     }
-    if (method == QLatin1StringView("getGyroscope")) {
-        return readingToJson(m_provider->gyroscopeReading(), QStringLiteral("gyroscope"));
+
+    if (!m_provider->isAvailable()) {
+        return QJsonObject{
+            {QStringLiteral("error"), QStringLiteral("unavailable")},
+        };
     }
+
+    const auto snap = m_provider->currentMotion();
+    if (!snap.has_value() || !isValidMotionSnapshot(*snap)) {
+        return QJsonObject{
+            {QStringLiteral("error"), QStringLiteral("unavailable")},
+        };
+    }
+
     return QJsonObject{
-        {QStringLiteral("ok"), false},
-        {QStringLiteral("error"), QStringLiteral("UNSUPPORTED_METHOD")},
-        {QStringLiteral("message"), QStringLiteral("Unknown motion method '%1'.").arg(method)},
+        {QStringLiteral("acceleration"), QJsonObject{
+            {QStringLiteral("x"), snap->acceleration.x},
+            {QStringLiteral("y"), snap->acceleration.y},
+            {QStringLiteral("z"), snap->acceleration.z},
+        }},
+        {QStringLiteral("rotationRate"), QJsonObject{
+            {QStringLiteral("alpha"), snap->rotationRate.alpha},
+            {QStringLiteral("beta"), snap->rotationRate.beta},
+            {QStringLiteral("gamma"), snap->rotationRate.gamma},
+        }},
+        {QStringLiteral("timestamp"), snap->timestamp},
     };
 }
 

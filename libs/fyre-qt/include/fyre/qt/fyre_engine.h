@@ -1,10 +1,5 @@
 #pragma once
 
-#include "fyre/bridge/engine_host.h"
-#include "fyre/bridge/geometry.h"
-#include "fyre/bridge/mock_host.h"
-#include "fyre/bridge/profile.h"
-#include "fyre/bridge/types.h"
 #include "fyre/qt/fyre_capabilities.h"
 #include "fyre/qt/fyre_element_registry.h"
 #include "fyre/qt/fyre_environment.h"
@@ -12,6 +7,7 @@
 #include "fyre/qt/fyre_image_loader.h"
 #include "fyre/qt/fyre_navigation.h"
 #include "fyre/qt/fyre_network_monitor.h"
+#include "fyre/qt/fyre_qt_types.h"
 #include "fyre/qt/fyre_store.h"
 #include "fyre/qt/fyre_theme.h"
 #include "fyre/qt/fyre_window_coordinator.h"
@@ -21,10 +17,12 @@
 #include <QPointer>
 #include <QQmlEngine>
 #include <QString>
+#include <QStringList>
 #include <QVariant>
 #include <QVariantList>
 #include <QVariantMap>
 
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -38,8 +36,9 @@ void initFyreQtResources();
 class FyreTabSession : public QObject {
     Q_OBJECT
 
-    Q_PROPERTY(qulonglong tabId READ tabId CONSTANT)
-    Q_PROPERTY(qulonglong rootNodeId READ rootNodeId NOTIFY stateChanged)
+    // Lossless decimal string 64-bit IDs for QML (NEVER JS Number!)
+    Q_PROPERTY(QString tabId READ tabId CONSTANT)
+    Q_PROPERTY(QString rootNodeId READ rootNodeId NOTIFY stateChanged)
     Q_PROPERTY(quint64 rootGeneration READ rootGeneration NOTIFY stateChanged)
     Q_PROPERTY(quint64 dataVersion READ dataVersion NOTIFY stateChanged)
     Q_PROPERTY(QVariantMap rootNodeVariant READ rootNodeVariant NOTIFY stateChanged)
@@ -60,7 +59,7 @@ class FyreTabSession : public QObject {
     Q_PROPERTY(QVariantMap lifecycleTemplateVariant READ lifecycleTemplateVariant NOTIFY lifecycleChanged)
     Q_PROPERTY(double lastCommitMs READ lastCommitMs NOTIFY stateChanged)
     Q_PROPERTY(FyreNavigationCoordinator* navigation READ navigation CONSTANT)
-    Q_PROPERTY(qulonglong focusedNodeId READ focusedNodeId NOTIFY focusChanged)
+    Q_PROPERTY(QString focusedNodeId READ focusedNodeId NOTIFY focusChanged)
     Q_PROPERTY(QVariantMap latestScrollCommand READ latestScrollCommand NOTIFY scrollCommandChanged)
     Q_PROPERTY(bool reducedMotion READ reducedMotion NOTIFY environmentChanged)
     Q_PROPERTY(FyreImageLoader* imageLoader READ imageLoader CONSTANT)
@@ -70,13 +69,22 @@ public:
         fyre::bridge::FyreEngineHost* host,
         fyre::bridge::TabId tabId,
         FyreFontRegistry* fontRegistry,
+        fyre::bridge::LifecycleTemplateStore* lifecycleStore,
         FyreElementRegistry* elementRegistry = nullptr,
         FyreImageLoader* imageLoader = nullptr,
         QObject* parent = nullptr);
     ~FyreTabSession() override;
 
-    [[nodiscard]] qulonglong tabId() const { return static_cast<qulonglong>(m_tabId); }
-    [[nodiscard]] qulonglong rootNodeId() const;
+    // String-encoded IDs for QML
+    [[nodiscard]] QString tabId() const { return tabIdToString(m_tabId); }
+    [[nodiscard]] QString rootNodeId() const;
+    [[nodiscard]] QString focusedNodeId() const;
+
+    // Raw 64-bit IDs for C++
+    [[nodiscard]] fyre::bridge::TabId rawTabId() const { return m_tabId; }
+    [[nodiscard]] fyre::bridge::NodeId rawRootNodeId() const;
+    [[nodiscard]] fyre::bridge::NodeId rawFocusedNodeId() const;
+
     [[nodiscard]] quint64 rootGeneration() const { return m_rootGeneration; }
     [[nodiscard]] quint64 dataVersion() const { return m_dataVersion; }
     [[nodiscard]] QVariantMap rootNodeVariant() const;
@@ -84,11 +92,13 @@ public:
     [[nodiscard]] int diagnosticCount() const { return static_cast<int>(m_store.diagnostics().size()); }
     [[nodiscard]] QVariantList diagnosticsVariant() const;
     [[nodiscard]] quint64 revision() const { return m_store.revision(); }
-    [[nodiscard]] QString pageTitle() const { return m_store.title(); }
-    [[nodiscard]] QString currentUrl() const;
+    [[nodiscard]] QString pageTitle() const { return m_pageTitle.isEmpty() ? m_store.title() : m_pageTitle; }
+    [[nodiscard]] QString currentUrl() const { return m_currentUrl; }
     [[nodiscard]] int historyDepth() const;
     [[nodiscard]] bool canGoBack() const;
     [[nodiscard]] bool canGoForward() const;
+    [[nodiscard]] QStringList historyEntries() const;
+    [[nodiscard]] int historyIndex() const;
     [[nodiscard]] QString connectionState() const;
     [[nodiscard]] bool isOffline() const;
     [[nodiscard]] QVariantMap activeDialog() const { return m_activeDialog; }
@@ -97,17 +107,16 @@ public:
     [[nodiscard]] QVariantMap lifecycleTemplateVariant() const { return m_lifecycleTemplateVariant; }
     [[nodiscard]] double lastCommitMs() const { return m_lastCommitMs; }
     [[nodiscard]] FyreNavigationCoordinator* navigation() const { return m_navigation; }
-    [[nodiscard]] qulonglong focusedNodeId() const;
     [[nodiscard]] QVariantMap latestScrollCommand() const { return m_latestScrollCommand; }
     [[nodiscard]] bool reducedMotion() const { return m_reducedMotion; }
     [[nodiscard]] FyreImageLoader* imageLoader() const { return m_imageLoader.data(); }
 
     [[nodiscard]] FyreStore& store() { return m_store; }
     [[nodiscard]] const FyreStore& store() const { return m_store; }
-    [[nodiscard]] const fyre::bridge::GeometrySnapshot& geometry() const { return m_geometry; }
-    [[nodiscard]] fyre::bridge::GeometrySnapshot& geometry() { return m_geometry; }
+    [[nodiscard]] const fyre::bridge::GeometrySnapshot& geometry() const { return *m_geometry; }
+    [[nodiscard]] fyre::bridge::GeometrySnapshot& geometry() { return *m_geometry; }
     [[nodiscard]] FyreFontRegistry* fontRegistry() const { return m_fontRegistry.data(); }
-    [[nodiscard]] fyre::bridge::FyreEngineHost* host() const { return m_host.data(); }
+    [[nodiscard]] fyre::bridge::FyreEngineHost* host() const { return m_host; }
 
     void setEnvironmentMonitor(FyreEnvironmentMonitor* envMonitor) { m_envMonitor = envMonitor; }
     void setActiveTabFlag(bool active);
@@ -115,38 +124,43 @@ public:
     void setReducedMotion(bool reduced);
     void setNetworkOffline(bool offline);
     void applyCommit(const fyre::bridge::RenderCommit& commit);
+    void handleHostNavigation(const fyre::bridge::NavigationEvent& event);
+    void handleHostNavigationFailure(const fyre::bridge::NavigationFailure& failure);
+    void handleHostDialogRequest(const fyre::bridge::DialogRequest& request);
+    void handleHostConnectionState(const fyre::bridge::ConnectionState& state);
+    void handleHostFontFace(const fyre::bridge::FontFacePayload& fontFace);
     void refreshFromStore();
     void shrinkForMemoryPressure(bool aggressive = false);
 
-    Q_INVOKABLE QVariantMap nodeVariant(qulonglong nodeId) const;
-    Q_INVOKABLE QVariantList childIds(qulonglong nodeId) const;
-    Q_INVOKABLE void activate(qulonglong nodeId);
-    Q_INVOKABLE void editControl(qulonglong nodeId, const QString& kind, const QVariant& value);
-    Q_INVOKABLE void updateBinding(
-        qulonglong nodeId,
-        const QString& attributeName,
-        const QVariant& value,
-        const QString& eventName = {});
+    // Scoped per-node proxy for O(changed_nodes) QML reactivity & ListView virtualization
+    Q_INVOKABLE fyre::qt::FyreNodeProxy* nodeProxy(const QString& nodeId);
+    [[nodiscard]] FyreNodeProxy* nodeProxy(fyre::bridge::NodeId nodeId);
+
+    // QML-invokable slots accepting lossless decimal string nodeId
+    Q_INVOKABLE QVariantMap nodeVariant(const QString& nodeId) const;
+    Q_INVOKABLE QStringList childIds(const QString& nodeId) const;
+    Q_INVOKABLE void activate(const QString& nodeId);
+    Q_INVOKABLE void editControl(const QString& nodeId, const QString& kind, const QVariant& value);
     Q_INVOKABLE void dispatchCustomEvent(
-        qulonglong nodeId,
+        const QString& nodeId,
         const QString& name,
         const QVariantMap& payload = {});
     Q_INVOKABLE bool dispatchCustomEventJson(
-        qulonglong nodeId,
+        const QString& nodeId,
         const QString& name,
         const QString& detailJson);
     Q_INVOKABLE void dispatchKeyEvent(
-        qulonglong nodeId,
+        const QString& nodeId,
         const QString& key,
         const QString& code,
         bool isDown,
         quint32 modifiers = 0);
     Q_INVOKABLE void dispatchImeEvent(
-        qulonglong nodeId,
+        const QString& nodeId,
         const QString& phase,
         const QString& text);
-    Q_INVOKABLE void setFocus(qulonglong nodeId, bool focused);
-    Q_INVOKABLE void setHover(qulonglong nodeId, bool hovered);
+    Q_INVOKABLE void setFocus(const QString& nodeId, bool focused);
+    Q_INVOKABLE void setHover(const QString& nodeId, bool hovered);
     Q_INVOKABLE void respondDialog(bool accepted, const QString& text = {});
     Q_INVOKABLE void triggerLifecycleAction(const QString& action);
     Q_INVOKABLE void navigate(const QString& path);
@@ -157,16 +171,16 @@ public:
     Q_INVOKABLE void popToRoot();
 
     // Runtime view fault isolation (FYRE-VIEW-001), <FontFace>, geometry & a11y hooks
-    Q_INVOKABLE void reportViewLoadError(qulonglong nodeId, const QString& tagName, const QString& errorMessage);
+    Q_INVOKABLE void reportViewLoadError(const QString& nodeId, const QString& tagName, const QString& errorMessage);
     Q_INVOKABLE void loadFontFaceNode(
-        qulonglong nodeId,
+        const QString& nodeId,
         const QString& family,
         const QString& src,
         const QString& weight = QStringLiteral("400"),
         const QString& style = QStringLiteral("normal"),
         const QString& display = QStringLiteral("swap"));
     Q_INVOKABLE void reportNodeGeometry(
-        qulonglong nodeId,
+        const QString& nodeId,
         double x,
         double y,
         double width,
@@ -174,10 +188,10 @@ public:
         bool visible = true,
         double zIndex = 0.0,
         const QString& renderedText = {});
-    Q_INVOKABLE void removeNodeGeometry(qulonglong nodeId);
-    Q_INVOKABLE QVariantMap nodeGeometry(qulonglong nodeId) const;
+    Q_INVOKABLE void removeNodeGeometry(const QString& nodeId);
+    Q_INVOKABLE QVariantMap nodeGeometry(const QString& nodeId) const;
     Q_INVOKABLE void reportScrollMetrics(
-        qulonglong nodeId,
+        const QString& nodeId,
         double contentWidth,
         double contentHeight,
         double offsetX,
@@ -189,7 +203,47 @@ public:
         double height,
         double devicePixelRatio = 1.0,
         double refreshHz = 60.0);
-    Q_INVOKABLE void notifyAccessibilityAnnouncement(qulonglong nodeId, const QString& message);
+    Q_INVOKABLE void notifyAccessibilityAnnouncement(const QString& nodeId, const QString& message);
+
+    // Convenient C++ uint64_t NodeId overloads (not exposed to QML JS Number coercion)
+    [[nodiscard]] QVariantMap nodeVariant(fyre::bridge::NodeId nodeId) const;
+    [[nodiscard]] QStringList childIds(fyre::bridge::NodeId nodeId) const;
+    void activate(fyre::bridge::NodeId nodeId);
+    void editControl(fyre::bridge::NodeId nodeId, const QString& kind, const QVariant& value);
+    void dispatchCustomEvent(fyre::bridge::NodeId nodeId, const QString& name, const QVariantMap& payload = {});
+    bool dispatchCustomEventJson(fyre::bridge::NodeId nodeId, const QString& name, const QString& detailJson);
+    void dispatchKeyEvent(fyre::bridge::NodeId nodeId, const QString& key, const QString& code, bool isDown, quint32 modifiers = 0);
+    void dispatchImeEvent(fyre::bridge::NodeId nodeId, const QString& phase, const QString& text);
+    void setFocus(fyre::bridge::NodeId nodeId, bool focused);
+    void setHover(fyre::bridge::NodeId nodeId, bool hovered);
+    void reportViewLoadError(fyre::bridge::NodeId nodeId, const QString& tagName, const QString& errorMessage);
+    void loadFontFaceNode(
+        fyre::bridge::NodeId nodeId,
+        const QString& family,
+        const QString& src,
+        const QString& weight = QStringLiteral("400"),
+        const QString& style = QStringLiteral("normal"),
+        const QString& display = QStringLiteral("swap"));
+    void reportNodeGeometry(
+        fyre::bridge::NodeId nodeId,
+        double x,
+        double y,
+        double width,
+        double height,
+        bool visible = true,
+        double zIndex = 0.0,
+        const QString& renderedText = {});
+    void removeNodeGeometry(fyre::bridge::NodeId nodeId);
+    [[nodiscard]] QVariantMap nodeGeometry(fyre::bridge::NodeId nodeId) const;
+    void reportScrollMetrics(
+        fyre::bridge::NodeId nodeId,
+        double contentWidth,
+        double contentHeight,
+        double offsetX,
+        double offsetY,
+        double viewportWidth,
+        double viewportHeight);
+    void notifyAccessibilityAnnouncement(fyre::bridge::NodeId nodeId, const QString& message);
 
 signals:
     void stateChanged();
@@ -202,34 +256,43 @@ signals:
     void scrollCommandChanged();
     void environmentChanged();
     void geometryUpdated();
-    void accessibilityAnnouncement(qulonglong nodeId, const QString& message);
+    void accessibilityAnnouncement(const QString& nodeId, const QString& message);
 
 private:
-    void handleHostCommit(const fyre::bridge::RenderCommit& commit);
-    void handleHostNavigation(const fyre::bridge::NavigationEvent& event);
-    void handleHostDialogRequest(const fyre::bridge::DialogRequest& request);
-    void handleHostDialogResponse(const fyre::bridge::DialogResponse& response);
-    void handleHostConnectionState(fyre::bridge::ConnectionState state);
     void scheduleLayoutNotification();
-    void updateActiveDialogFromHost();
-    void updateLifecycleOverlay(const fyre::bridge::NavigationEvent& event);
+    void rebuildPendingDialogsVariant();
+    void showLifecycleOverlay(
+        fyre::bridge::LifecycleKind kind,
+        const QString& originUrl,
+        const QString& errorMessage,
+        int statusCode,
+        const QString& failedUrl);
+    void clearNodeProxies();
+    [[nodiscard]] std::optional<fyre::bridge::TabHistory> queryHostTabHistory() const;
 
-    QPointer<fyre::bridge::FyreEngineHost> m_host;
+    fyre::bridge::FyreEngineHost* m_host = nullptr;
     fyre::bridge::TabId m_tabId = fyre::bridge::kInvalidTabId;
     QPointer<FyreFontRegistry> m_fontRegistry;
+    fyre::bridge::LifecycleTemplateStore* m_lifecycleStore = nullptr;
     QPointer<FyreImageLoader> m_imageLoader;
     QPointer<FyreEnvironmentMonitor> m_envMonitor;
     FyreStore m_store;
-    fyre::bridge::GeometrySnapshot m_geometry;
+    std::shared_ptr<fyre::bridge::GeometrySnapshot> m_geometry;
     fyre::bridge::ViewportMetrics m_lastViewport;
     bool m_isActiveTab = true;
     QTimer* m_layoutNotifyTimer = nullptr;
     FyreNavigationCoordinator* m_navigation = nullptr;
     LifecycleContext m_lifecycleContext;
 
+    QHash<fyre::bridge::NodeId, FyreNodeProxy*> m_nodeProxies;
+    std::deque<fyre::bridge::DialogRequest> m_pendingDialogQueue;
+
+    QString m_currentUrl;
+    QString m_pageTitle;
+    fyre::bridge::ConnectionState m_connectionState = fyre::bridge::ConnectionState::connected();
+
     quint64 m_rootGeneration = 0;
     quint64 m_dataVersion = 0;
-    quint64 m_lastCommitRevision = 0;
     quint64 m_lastScrollSeq = 0;
     bool m_inResync = false;
     bool m_reducedMotion = false;
@@ -241,12 +304,6 @@ private:
     QVariantMap m_lifecycleTemplateVariant;
     QVariantMap m_latestScrollCommand;
     std::function<void(const QString&)> m_lifecycleActionHandler;
-
-    quint64 m_commitListenerToken = 0;
-    quint64 m_navListenerToken = 0;
-    quint64 m_dialogReqListenerToken = 0;
-    quint64 m_dialogRespListenerToken = 0;
-    quint64 m_connListenerToken = 0;
 };
 
 class FyreEngine : public QObject {
@@ -261,9 +318,9 @@ class FyreEngine : public QObject {
     Q_PROPERTY(bool autoReloadOnReconnect READ autoReloadOnReconnect WRITE setAutoReloadOnReconnect NOTIFY autoReloadOnReconnectChanged)
     Q_PROPERTY(FyreNetworkMonitor* networkMonitor READ networkMonitor CONSTANT)
     Q_PROPERTY(bool debugDxEnabled READ debugDxEnabled CONSTANT)
-#ifndef NDEBUG
+#ifdef FYRE_ENABLE_DEBUG_TOOLS
     Q_PROPERTY(bool diagnosticsHudVisible READ diagnosticsHudVisible WRITE setDiagnosticsHudVisible NOTIFY diagnosticsOverlayChanged)
-    Q_PROPERTY(qulonglong highlightedNodeId READ highlightedNodeId NOTIFY diagnosticsOverlayChanged)
+    Q_PROPERTY(QString highlightedNodeId READ highlightedNodeId NOTIFY diagnosticsOverlayChanged)
 #endif
 
 public:
@@ -281,7 +338,13 @@ public:
 
     // Host & subsystems
     [[nodiscard]] fyre::bridge::FyreEngineHost* host() const { return m_host; }
+    [[nodiscard]] fyre::bridge::CraneMockHost* craneMockHost() const;
     [[nodiscard]] fyre::bridge::LocalVmlMockHost* localMockHost() const;
+    [[nodiscard]] std::shared_ptr<fyre::bridge::HostEventQueue> eventQueue() const { return m_eventQueue; }
+    [[nodiscard]] fyre::bridge::LifecycleTemplateStore& lifecycleStore() { return m_lifecycleStore; }
+    [[nodiscard]] const fyre::bridge::LifecycleTemplateStore& lifecycleStore() const { return m_lifecycleStore; }
+    size_t ingestLifecycleVml(const QString& originUrl, const QString& rawVml);
+
     [[nodiscard]] FyreElementRegistry& elementRegistry() { return *m_elementRegistry; }
     [[nodiscard]] const FyreElementRegistry& elementRegistry() const { return *m_elementRegistry; }
     [[nodiscard]] FyreFontRegistry& fontRegistry() { return m_fontRegistry; }
@@ -295,27 +358,34 @@ public:
     [[nodiscard]] FyreWindowCoordinator* windowCoordinator() const { return m_windowCoordinator; }
     [[nodiscard]] FyreDeepLinkRouter* deepLinkRouter() const { return m_deepLinkRouter; }
 
-    // Multi-tab API
+    // Thread-safe event queue drainer (runs automatically on Qt GUI thread)
+    Q_INVOKABLE void drainHostEvents();
+
+    // Multi-tab API (lossless decimal string IDs for QML + uint64_t C++ overloads)
     [[nodiscard]] FyreTabSession* activeSession() const { return m_activeSession.data(); }
     [[nodiscard]] int tabCount() const { return static_cast<int>(m_sessions.size()); }
     [[nodiscard]] QVector<fyre::bridge::TabId> openTabIds() const;
     Q_INVOKABLE FyreTabSession* openTab(const QString& initialUrl = {});
     Q_INVOKABLE FyreTabSession* createSession(const QString& initialPath = {});
-    Q_INVOKABLE bool closeTab(qulonglong tabId);
-    Q_INVOKABLE FyreTabSession* session(qulonglong tabId) const;
-    Q_INVOKABLE bool setActiveTab(qulonglong tabId);
+    Q_INVOKABLE bool closeTab(const QString& tabId);
+    Q_INVOKABLE FyreTabSession* session(const QString& tabId) const;
+    Q_INVOKABLE bool setActiveTab(const QString& tabId);
+    bool closeTab(fyre::bridge::TabId tabId);
+    [[nodiscard]] FyreTabSession* session(fyre::bridge::TabId tabId) const;
+    bool setActiveTab(fyre::bridge::TabId tabId);
 
     // Theme & profile
-    [[nodiscard]] QString themeId() const { return fyre::bridge::toWireString(m_theme); }
+    [[nodiscard]] QString themeId() const { return toWireString(m_theme); }
     [[nodiscard]] QVariantMap theme() const { return paletteForTheme(m_theme).toVariantMap(); }
     [[nodiscard]] QVariantList availableThemes() const { return allOmarchyPalettesVariant(); }
-    [[nodiscard]] QString acceptHeader() const;
+    [[nodiscard]] const QtClientProfile& clientProfile() const { return m_profile; }
+    [[nodiscard]] QString acceptHeader() const { return m_profile.toAcceptHeader(); }
     [[nodiscard]] bool hasExplicitThemeOverride() const { return m_hasExplicitThemeOverride; }
     Q_INVOKABLE void setTheme(const QString& themeId);
-    void setClientProfile(const fyre::bridge::ClientProfile& profile);
+    void setClientProfile(const QtClientProfile& profile);
 
     // Capabilities
-    void registerCapability(std::shared_ptr<FyreCapabilityProvider> provider);
+    bool registerCapability(std::shared_ptr<FyreCapabilityProvider> provider);
     bool unregisterCapability(const QString& capabilityId);
     Q_INVOKABLE QStringList registeredCapabilityIds() const;
 
@@ -331,7 +401,7 @@ public:
     // Memory pressure, storage flush, auto-reload & session persistence
     [[nodiscard]] bool autoReloadOnReconnect() const { return m_autoReloadOnReconnect; }
     void setAutoReloadOnReconnect(bool enabled);
-    void handleMemoryPressure(fyre::bridge::MemoryPressureLevel level);
+    void handleMemoryPressure(MemoryPressureLevel level);
     Q_INVOKABLE void triggerMemoryPressure(const QString& level);
     Q_INVOKABLE void flushStorage();
 
@@ -340,19 +410,21 @@ public:
     [[nodiscard]] std::optional<QByteArray> serializeSessionState() const;
     bool restoreSessionStateJson(const QByteArray& json);
 
-    // Debug-only DX support (stripped completely in Release builds)
+    // Debug-only DX support (stripped completely in Release builds — single & multi-config!)
     [[nodiscard]] bool debugDxEnabled() const {
-#ifndef NDEBUG
+#ifdef FYRE_ENABLE_DEBUG_TOOLS
         return true;
 #else
         return false;
 #endif
     }
-#ifndef NDEBUG
+#ifdef FYRE_ENABLE_DEBUG_TOOLS
     [[nodiscard]] bool diagnosticsHudVisible() const { return m_diagnosticsHudVisible; }
     void setDiagnosticsHudVisible(bool visible);
-    [[nodiscard]] qulonglong highlightedNodeId() const { return m_highlightedNodeId; }
-    Q_INVOKABLE void setHighlightedNode(qulonglong nodeId);
+    [[nodiscard]] QString highlightedNodeId() const { return nodeIdToString(m_highlightedNodeId); }
+    [[nodiscard]] fyre::bridge::NodeId rawHighlightedNodeId() const { return m_highlightedNodeId; }
+    Q_INVOKABLE void setHighlightedNode(const QString& nodeId);
+    void setHighlightedNode(fyre::bridge::NodeId nodeId);
     Q_INVOKABLE void clearHighlightedNode();
     Q_INVOKABLE QVariantMap diagnosticsOverlaySnapshot() const;
 #endif
@@ -366,16 +438,25 @@ signals:
     void profileChanged();
     void autoReloadOnReconnectChanged();
     void memoryPressureHandled(int level);
-#ifndef NDEBUG
+#ifdef FYRE_ENABLE_DEBUG_TOOLS
     void diagnosticsOverlayChanged();
 #endif
 
 private:
+    class BridgeEventDelegate;
+
     void registerDefaultCapabilities();
     void wireHostHooks();
+    void enqueueHostEvent(fyre::bridge::HostEvent event);
+    void dispatchHostEventOnUiThread(const fyre::bridge::HostEvent& event);
 
     std::unique_ptr<fyre::bridge::LocalVmlMockHost> m_ownedHost;
-    QPointer<fyre::bridge::FyreEngineHost> m_host;
+    fyre::bridge::FyreEngineHost* m_host = nullptr;
+    std::shared_ptr<fyre::bridge::HostEventQueue> m_eventQueue;
+    std::unique_ptr<BridgeEventDelegate> m_bridgeDelegate;
+    bool m_drainingQueue = false;
+
+    fyre::bridge::LifecycleTemplateStore m_lifecycleStore;
     FyreElementRegistry* m_elementRegistry = nullptr;
     quint64 m_registryListenerToken = 0;
 
@@ -389,15 +470,16 @@ private:
 
     QHash<fyre::bridge::TabId, FyreTabSession*> m_sessions;
     QPointer<FyreTabSession> m_activeSession;
-    fyre::bridge::OmarchyTheme m_theme = fyre::bridge::OmarchyTheme::TokyoNight;
+    QtClientProfile m_profile;
+    OmarchyTheme m_theme = OmarchyTheme::TokyoNight;
     bool m_hasExplicitThemeOverride = false;
     bool m_started = false;
     bool m_shutdown = false;
     bool m_autoReloadOnReconnect = true;
 
-#ifndef NDEBUG
+#ifdef FYRE_ENABLE_DEBUG_TOOLS
     bool m_diagnosticsHudVisible = false;
-    qulonglong m_highlightedNodeId = 0;
+    fyre::bridge::NodeId m_highlightedNodeId = fyre::bridge::kInvalidNodeId;
 #endif
 };
 

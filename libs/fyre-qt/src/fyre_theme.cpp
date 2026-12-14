@@ -2,8 +2,6 @@
 
 namespace fyre::qt {
 
-using fyre::bridge::OmarchyTheme;
-
 QVariantMap OmarchyPalette::toVariantMap() const {
     return QVariantMap{
         {QStringLiteral("id"), id},

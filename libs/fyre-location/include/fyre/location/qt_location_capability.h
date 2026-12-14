@@ -4,7 +4,7 @@
 
 #include <QString>
 
-#include <functional>
+#include <memory>
 #include <optional>
 
 namespace fyre::location {
@@ -12,26 +12,27 @@ namespace fyre::location {
 struct LocationCoordinate {
     double latitude = 0.0;
     double longitude = 0.0;
-    double altitude = 0.0;
-    double horizontalAccuracy = 0.0;
-    qint64 timestampMs = 0;
+    double accuracy = 0.0;
+    double timestamp = 0.0;
 };
 
 class LocationProvider {
 public:
     virtual ~LocationProvider() = default;
+    // Returns "granted", "denied", or "unavailable".
     [[nodiscard]] virtual QString authorizationStatus() const = 0;
-    [[nodiscard]] virtual bool requestPermission() = 0;
-    [[nodiscard]] virtual std::optional<LocationCoordinate> currentPosition() = 0;
+    [[nodiscard]] virtual std::optional<LocationCoordinate> currentPosition(
+        bool enableHighAccuracy,
+        double timeoutMs) = 0;
 };
 
-class QtLocationCapability final : public fyre::qt::FyreCapabilityProvider {
+class QtGeolocationCapability final : public fyre::qt::FyreCapabilityProvider {
 public:
-    QtLocationCapability();
-    explicit QtLocationCapability(std::shared_ptr<LocationProvider> provider);
-    ~QtLocationCapability() override = default;
+    QtGeolocationCapability();
+    explicit QtGeolocationCapability(std::shared_ptr<LocationProvider> provider);
+    ~QtGeolocationCapability() override = default;
 
-    [[nodiscard]] QString capabilityId() const override { return QStringLiteral("fyre.location"); }
+    [[nodiscard]] QString capabilityId() const override { return QStringLiteral("fyre.geolocation"); }
     [[nodiscard]] QJsonObject invoke(const QString& method, const QJsonObject& payload) override;
 
     [[nodiscard]] static bool hasQtPositioningBackend();
@@ -39,5 +40,8 @@ public:
 private:
     std::shared_ptr<LocationProvider> m_provider;
 };
+
+// Backwards-compatible C++ type alias (capabilityId() is strictly canonical "fyre.geolocation").
+using QtLocationCapability = QtGeolocationCapability;
 
 } // namespace fyre::location

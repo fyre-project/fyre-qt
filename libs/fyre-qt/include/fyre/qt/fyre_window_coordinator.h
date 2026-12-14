@@ -1,6 +1,6 @@
 #pragma once
 
-#include "fyre/bridge/types.h"
+#include "fyre/qt/fyre_qt_types.h"
 
 #include <QByteArray>
 #include <QHash>
@@ -50,8 +50,8 @@ public:
     [[nodiscard]] std::optional<FyreWindowRecord> windowRecord(quint64 windowId) const;
 
 signals:
-    void windowOpened(qulonglong windowId, const QString& url);
-    void windowClosed(qulonglong windowId);
+    void windowOpened(const QString& windowId, const QString& url);
+    void windowClosed(const QString& windowId);
     void windowRejected(const QString& url, const QString& reason);
 
 private:

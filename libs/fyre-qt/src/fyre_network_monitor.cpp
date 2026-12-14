@@ -9,7 +9,7 @@ using fyre::bridge::ReachabilityState;
 FyreNetworkMonitor::FyreNetworkMonitor(QObject* parent)
     : QObject(parent) {
     m_state.isConnected = true;
-    m_state.interfaceKind = QStringLiteral("wifi");
+    m_state.interfaceKind = "wifi";
 }
 
 void FyreNetworkMonitor::startMonitoring() {
@@ -64,19 +64,19 @@ ReachabilityState FyreNetworkMonitor::readFromQtBackend() const {
     st.isConstrained = false;
     switch (info->transportMedium()) {
     case QNetworkInformation::TransportMedium::Ethernet:
-        st.interfaceKind = QStringLiteral("wired");
+        st.interfaceKind = "wired";
         break;
     case QNetworkInformation::TransportMedium::WiFi:
-        st.interfaceKind = QStringLiteral("wifi");
+        st.interfaceKind = "wifi";
         break;
     case QNetworkInformation::TransportMedium::Cellular:
-        st.interfaceKind = QStringLiteral("cellular");
+        st.interfaceKind = "cellular";
         break;
     case QNetworkInformation::TransportMedium::Bluetooth:
-        st.interfaceKind = QStringLiteral("bluetooth");
+        st.interfaceKind = "bluetooth";
         break;
     default:
-        st.interfaceKind = QStringLiteral("other");
+        st.interfaceKind = "other";
         break;
     }
     return st;

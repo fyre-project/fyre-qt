@@ -1,6 +1,6 @@
 #pragma once
 
-#include "fyre/bridge/types.h"
+#include "fyre/qt/fyre_qt_types.h"
 
 #include <QByteArray>
 #include <QHash>
@@ -11,6 +11,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 
 class QNetworkAccessManager;
 
@@ -29,7 +30,7 @@ class FyreFontRegistry : public QObject {
     Q_OBJECT
 
 public:
-    static constexpr qint64 kMaxFontBytes = 8 * 1024 * 1024;
+    static constexpr qint64 kMaxFontBytes = 16 * 1024 * 1024;
     static constexpr int kTransferTimeoutMs = 15000;
 
     using RemoteFetcher = std::function<void(
@@ -46,12 +47,16 @@ public:
     [[nodiscard]] QString diskCacheDirectory() const;
     void setRemoteFetcher(RemoteFetcher fetcher);
 
+    [[nodiscard]] static bool isUnsupportedWoffPayload(const QByteArray& fontBytes);
+    [[nodiscard]] static bool isAllowedFontSourceUrl(const QString& url);
+
     bool registerFontBytes(
         const QString& familyAlias,
         const QByteArray& fontBytes,
         int weight = 400,
         const QString& style = QStringLiteral("normal"),
-        const QString& sourceUrl = {});
+        const QString& sourceUrl = {},
+        fyre::bridge::NodeId sourceNodeId = fyre::bridge::kInvalidNodeId);
     bool registerFontFile(
         const QString& familyAlias,
         const QString& filePath,
@@ -63,8 +68,15 @@ public:
         int weight = 400,
         const QString& style = QStringLiteral("normal"));
 
-    bool registerFromDescriptor(
-        const fyre::bridge::FontFaceDescriptor& descriptor,
+    // Register directly from crane-mock v0.3.0 CRANE_EVENT_FONT_FACE binary payload
+    bool registerFromPayload(const fyre::bridge::FontFacePayload& payload);
+
+    // Register from <FontFace> VML element attributes
+    bool registerFromAttributes(
+        const QString& family,
+        const QString& src,
+        const QString& weight = QStringLiteral("400"),
+        const QString& style = QStringLiteral("normal"),
         fyre::bridge::NodeId sourceNodeId = fyre::bridge::kInvalidNodeId);
 
     [[nodiscard]] bool isLoaded(const QString& family) const;
@@ -83,12 +95,13 @@ public:
     void clearRemoteFonts();
 
 signals:
-    void fontLoaded(const QString& family, qulonglong sourceNodeId);
-    void fontLoadFailed(const QString& family, const QString& errorMessage, qulonglong sourceNodeId);
+    void fontLoaded(const QString& family, const QString& sourceNodeId);
+    void fontLoadFailed(const QString& family, const QString& errorMessage, const QString& sourceNodeId);
 
 private:
     static int parseWeightString(const QString& raw);
     static QString normalizeStyleString(const QString& raw);
+    static QString styleToString(fyre::bridge::FontStyle style);
     void fetchRemoteFont(
         const QString& family,
         const QString& url,

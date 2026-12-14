@@ -2,12 +2,32 @@
 
 #include "fyre/qt/fyre_diagnostics.h"
 
+#include <algorithm>
+
 namespace fyre::qt {
 
-using fyre::bridge::DiagnosticSeverity;
 using fyre::bridge::NavigationEvent;
-using fyre::bridge::NavigationEventKind;
+using fyre::bridge::NavigationFailure;
+using fyre::bridge::NavigationKind;
 using fyre::bridge::PresentationHint;
+
+QString presentationHintToWireString(PresentationHint hint) {
+    switch (hint) {
+    case PresentationHint::None:
+        return QStringLiteral("none");
+    case PresentationHint::Push:
+        return QStringLiteral("push");
+    case PresentationHint::Replace:
+        return QStringLiteral("replace");
+    case PresentationHint::Sheet:
+        return QStringLiteral("sheet");
+    case PresentationHint::FullScreenCover:
+        return QStringLiteral("fullScreenCover");
+    case PresentationHint::PopToRoot:
+        return QStringLiteral("popToRoot");
+    }
+    return QStringLiteral("none");
+}
 
 QVariantMap NavigationStackEntry::toVariantMap() const {
     return QVariantMap{
@@ -15,7 +35,7 @@ QVariantMap NavigationStackEntry::toVariantMap() const {
         {QStringLiteral("title"), title},
         {QStringLiteral("entryIndex"), entryIndex},
         {QStringLiteral("entryKey"), entryKey},
-        {QStringLiteral("presentationHint"), fyre::bridge::toWireString(presentationHint)},
+        {QStringLiteral("presentationHint"), presentationHintToWireString(presentationHint)},
         {QStringLiteral("hasSnapshot"), !frozenSnapshot.isEmpty()},
     };
 }
@@ -67,32 +87,31 @@ QVariantMap FyreNavigationCoordinator::frozenSnapshotForKey(const QString& entry
     return it->second->second;
 }
 
+void FyreNavigationCoordinator::applyNavigationFailure(const NavigationFailure& failure) {
+    const QString failedUrl = toQString(failure.url);
+    const QString message = toQString(failure.message);
+    const int statusCode = failure.statusCode.has_value() ? static_cast<int>(*failure.statusCode) : 0;
+    const QString code = (failure.isOffline || statusCode >= 400)
+        ? QString(DiagnosticCodes::kNavigationRouteFailed)
+        : QString(DiagnosticCodes::kNavigationBlocked);
+    showErrorBanner(code, message, failedUrl, statusCode);
+}
+
 void FyreNavigationCoordinator::applyNavigationEvent(
     const NavigationEvent& event,
     const QVariantMap& previousRootSnapshot,
     const QVariantMap& newRootSnapshot) {
-    if (event.kind == NavigationEventKind::Started) {
-        return;
-    }
-
-    if (event.kind == NavigationEventKind::Failed) {
-        const QString code = event.isOffline
-            ? QString(DiagnosticCodes::kNavigationRouteFailed)
-            : (event.statusCode == 404 || event.statusCode >= 400
-                   ? QString(DiagnosticCodes::kNavigationRouteFailed)
-                   : QString(DiagnosticCodes::kNavigationBlocked));
-        showErrorBanner(code, event.errorMessage, event.path, event.statusCode);
-        return;
-    }
-
     // Clear error banner upon successful commit
     if (m_errorBanner.value(QStringLiteral("active")).toBool()) {
         dismissErrorBanner();
     }
 
-    const QString key = event.entryKey.isEmpty()
-        ? QStringLiteral("%1#%2").arg(event.path).arg(event.entryIndex)
-        : event.entryKey;
+    const QString url = toQString(event.url);
+    const QString title = event.title.has_value() ? toQString(*event.title) : QString{};
+    const QString rawKey = toQString(event.entryKey);
+    const QString key = rawKey.isEmpty()
+        ? QStringLiteral("%1#%2").arg(url).arg(event.entryIndex)
+        : rawKey;
 
     if (!m_stack.isEmpty() && !previousRootSnapshot.isEmpty()) {
         m_stack.back().frozenSnapshot = previousRootSnapshot;
@@ -105,8 +124,8 @@ void FyreNavigationCoordinator::applyNavigationEvent(
     if (hint == PresentationHint::Sheet) {
         m_activeSheet = QVariantMap{
             {QStringLiteral("active"), true},
-            {QStringLiteral("url"), event.path},
-            {QStringLiteral("title"), event.title.isEmpty() ? event.path : event.title},
+            {QStringLiteral("url"), url},
+            {QStringLiteral("title"), title.isEmpty() ? url : title},
             {QStringLiteral("entryKey"), key},
             {QStringLiteral("snapshot"), newRootSnapshot},
         };
@@ -117,8 +136,8 @@ void FyreNavigationCoordinator::applyNavigationEvent(
     if (hint == PresentationHint::FullScreenCover) {
         m_activeFullScreenCover = QVariantMap{
             {QStringLiteral("active"), true},
-            {QStringLiteral("url"), event.path},
-            {QStringLiteral("title"), event.title.isEmpty() ? event.path : event.title},
+            {QStringLiteral("url"), url},
+            {QStringLiteral("title"), title.isEmpty() ? url : title},
             {QStringLiteral("entryKey"), key},
             {QStringLiteral("snapshot"), newRootSnapshot},
         };
@@ -127,9 +146,9 @@ void FyreNavigationCoordinator::applyNavigationEvent(
     }
 
     NavigationStackEntry entry;
-    entry.url = event.path;
-    entry.title = event.title.isEmpty() ? event.path : event.title;
-    entry.entryIndex = event.entryIndex;
+    entry.url = url;
+    entry.title = title.isEmpty() ? url : title;
+    entry.entryIndex = static_cast<int>(event.entryIndex);
     entry.entryKey = key;
     entry.presentationHint = hint;
 
@@ -142,22 +161,24 @@ void FyreNavigationCoordinator::applyNavigationEvent(
         if (m_activeFullScreenCover.value(QStringLiteral("active")).toBool()) {
             dismissFullScreenCover();
         }
-    } else if (hint == PresentationHint::Replace) {
+    } else if (hint == PresentationHint::Replace
+               || event.kind == NavigationKind::SameDocumentReplace
+               || event.kind == NavigationKind::SameDocumentTraverse
+               || (!m_stack.isEmpty() && entry.entryIndex >= 0 && entry.entryIndex <= m_stack.back().entryIndex)) {
         if (m_stack.isEmpty()) {
             m_stack.append(std::move(entry));
-        } else if (event.entryIndex >= 0 && event.entryIndex < m_stack.back().entryIndex) {
-            const qsizetype targetSize = std::max<qsizetype>(1, static_cast<qsizetype>(event.entryIndex) + 1);
+        } else if (entry.entryIndex >= 0 && entry.entryIndex < m_stack.back().entryIndex) {
+            const qsizetype targetSize = std::max<qsizetype>(1, static_cast<qsizetype>(entry.entryIndex) + 1);
             while (m_stack.size() > targetSize) {
                 m_stack.removeLast();
             }
             m_stack.back() = std::move(entry);
-        } else if (event.entryIndex > m_stack.back().entryIndex) {
+        } else if (entry.entryIndex > m_stack.back().entryIndex) {
             m_stack.append(std::move(entry));
         } else {
             m_stack.back() = std::move(entry);
         }
     } else {
-        // Push or None
         m_stack.append(std::move(entry));
     }
 

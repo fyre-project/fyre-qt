@@ -3,6 +3,8 @@
 #include "fyre/qt/fyre_diagnostics.h"
 #include "fyre/qt/fyre_engine.h"
 
+#include <fyre/bridge/url_sanitizer.hpp>
+
 #include <QDesktopServices>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -12,13 +14,26 @@
 
 namespace fyre::qt {
 
-using fyre::bridge::DiagnosticSeverity;
-
 namespace {
 
-bool containsPathTraversal(const QString& raw) {
+bool isDeniedScheme(const QString& lowered) {
+    return lowered.isEmpty()
+        || lowered == QLatin1StringView("javascript")
+        || lowered == QLatin1StringView("vbscript")
+        || lowered == QLatin1StringView("file")
+        || lowered == QLatin1StringView("data")
+        || lowered == QLatin1StringView("intent")
+        || lowered == QLatin1StringView("content");
+}
+
+bool hasControlOrTraversal(const QString& raw) {
+    if (raw.contains(QLatin1Char('\r')) || raw.contains(QLatin1Char('\n')) || raw.contains(QLatin1Char('\0'))
+        || raw.contains(QLatin1Char('\\'))) {
+        return true;
+    }
     const QString decoded = QUrl::fromPercentEncoding(raw.toUtf8());
-    if (decoded.contains(QChar(0)) || decoded.contains(u'\\')) {
+    if (decoded.contains(QLatin1Char('\r')) || decoded.contains(QLatin1Char('\n')) || decoded.contains(QLatin1Char('\0'))
+        || decoded.contains(QLatin1Char('\\'))) {
         return true;
     }
     const QStringList segments = decoded.split(u'/', Qt::SkipEmptyParts);
@@ -45,23 +60,7 @@ void FyreWindowCoordinator::setWindowFactory(WindowFactory factory) {
 }
 
 bool FyreWindowCoordinator::isUrlSchemeAllowed(const QString& rawUrl) {
-    const QString trimmed = rawUrl.trimmed();
-    if (trimmed.isEmpty()) {
-        return false;
-    }
-    if (trimmed.startsWith(u'/')) {
-        return !containsPathTraversal(trimmed);
-    }
-    const QUrl parsed(trimmed);
-    if (!parsed.isValid()) {
-        return false;
-    }
-    const QString scheme = parsed.scheme().toLower();
-    if (scheme != QLatin1StringView("https") && scheme != QLatin1StringView("http")
-        && scheme != QLatin1StringView("fyre")) {
-        return false;
-    }
-    return !containsPathTraversal(parsed.path());
+    return fyre::bridge::sanitizeUrl(toStdString(rawUrl), fyre::bridge::UrlContext::Navigation).has_value();
 }
 
 quint64 FyreWindowCoordinator::openWindow(
@@ -69,7 +68,8 @@ quint64 FyreWindowCoordinator::openWindow(
     const QString& title,
     int width,
     int height) {
-    if (!isUrlSchemeAllowed(url)) {
+    const auto safeUrl = fyre::bridge::sanitizeUrl(toStdString(url), fyre::bridge::UrlContext::Navigation);
+    if (!safeUrl.has_value()) {
         const QString reason = QStringLiteral("Rejected unsafe window URL '%1'.").arg(url);
         FyreDiagnostics::shared().emitDiagnostic(
             DiagnosticSeverity::Warning,
@@ -81,14 +81,14 @@ quint64 FyreWindowCoordinator::openWindow(
 
     FyreWindowRecord rec;
     rec.windowId = m_nextWindowId++;
-    rec.url = url.trimmed();
+    rec.url = toQString(*safeUrl);
     rec.title = title.isEmpty() ? rec.url : title;
     rec.width = std::clamp(width, 320, 4096);
     rec.height = std::clamp(height, 240, 4096);
 
     if (m_engine != nullptr) {
         if (FyreTabSession* tab = m_engine->openTab(rec.url)) {
-            rec.tabId = static_cast<fyre::bridge::TabId>(tab->tabId());
+            rec.tabId = tab->rawTabId();
         }
     }
 
@@ -100,7 +100,7 @@ quint64 FyreWindowCoordinator::openWindow(
     }
 
     m_windows.insert(rec.windowId, rec);
-    emit windowOpened(static_cast<qulonglong>(rec.windowId), rec.url);
+    emit windowOpened(nodeIdToString(rec.windowId), rec.url);
     return rec.windowId;
 }
 
@@ -114,7 +114,7 @@ bool FyreWindowCoordinator::closeWindow(quint64 windowId) {
     if (m_engine != nullptr && tid != fyre::bridge::kInvalidTabId) {
         m_engine->closeTab(tid);
     }
-    emit windowClosed(static_cast<qulonglong>(windowId));
+    emit windowClosed(nodeIdToString(windowId));
     return true;
 }
 
@@ -145,9 +145,7 @@ FyreDeepLinkRouter::~FyreDeepLinkRouter() {
 
 void FyreDeepLinkRouter::registerScheme(const QString& scheme) {
     const QString lowered = scheme.trimmed().toLower();
-    if (lowered.isEmpty() || lowered == QLatin1StringView("javascript")
-        || lowered == QLatin1StringView("vbscript") || lowered == QLatin1StringView("file")
-        || lowered == QLatin1StringView("data")) {
+    if (isDeniedScheme(lowered)) {
         return;
     }
     if (!m_schemes.contains(lowered)) {
@@ -167,15 +165,20 @@ bool FyreDeepLinkRouter::isSafeDeepLink(const QUrl& url, const QStringList& allo
     if (!url.isValid() || url.isEmpty()) {
         return false;
     }
+    const QString raw = url.toString(QUrl::FullyEncoded);
     const QString scheme = url.scheme().toLower();
-    if (scheme == QLatin1StringView("javascript") || scheme == QLatin1StringView("vbscript")
-        || scheme == QLatin1StringView("file") || scheme == QLatin1StringView("data")) {
+    if (isDeniedScheme(scheme) || !url.userInfo().isEmpty()) {
         return false;
     }
     if (!allowedSchemes.isEmpty() && !allowedSchemes.contains(scheme)) {
         return false;
     }
-    if (containsPathTraversal(url.toString()) || containsPathTraversal(url.path())) {
+    if (scheme == QLatin1StringView("http") || scheme == QLatin1StringView("https")
+        || scheme == QLatin1StringView("fyre")) {
+        return fyre::bridge::sanitizeUrl(toStdString(raw), fyre::bridge::UrlContext::DeepLink).has_value();
+    }
+    // Custom app-registered scheme: reject traversal, control chars, userinfo, and protocol-relative ambiguity
+    if (hasControlOrTraversal(raw) || hasControlOrTraversal(url.path())) {
         return false;
     }
     return true;
@@ -254,7 +257,6 @@ std::optional<QByteArray> FyreRestorableSessionState::toJson() const {
         return encoded;
     }
 
-    // Trim oldest history entries per tab to stay cleanly within the 64 KB budget
     bool trimmedAny = true;
     while (encoded.size() > kMaxJsonBytes && trimmedAny) {
         trimmedAny = false;

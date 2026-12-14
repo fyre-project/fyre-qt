@@ -13,7 +13,6 @@ Item {
     readonly property bool isVisible: Boolean(engine && engine.debugDxEnabled && engine.diagnosticsHudVisible)
     readonly property var snapshot: {
         var _t = refreshTick
-        var _v = session ? session.dataVersion : 0
         return (isVisible && engine && engine.diagnosticsOverlaySnapshot)
                ? engine.diagnosticsOverlaySnapshot()
                : ({})

@@ -1,15 +1,15 @@
 #pragma once
 
-#include "fyre/bridge/mock_host.h"
-#include "fyre/bridge/profile.h"
 #include "fyre/qt/fyre_engine.h"
 #include "fyre/showcase/showcase_route.h"
 
+#include <QHash>
 #include <QObject>
 #include <QString>
 #include <QVariantList>
 #include <QVariantMap>
 
+#include <functional>
 #include <memory>
 
 namespace fyre::showcase {
@@ -99,6 +99,13 @@ signals:
 
 private:
     void registerAllRoutesAndStylesheets();
+    void requestDialog(
+        fyre::bridge::TabId tabId,
+        fyre::bridge::DialogKind kind,
+        const QString& title,
+        const QString& message,
+        const QString& defaultText = {},
+        std::function<void(const fyre::bridge::DialogResponse&)> callback = {});
     void handleInputEvent(const fyre::bridge::InputEvent& event);
     void handleLifecycleAction(const QString& action);
     void emitTextUpdate(QStringView elementId, const QString& newText);
@@ -122,6 +129,9 @@ private:
     QString m_currentVmlSource;
     double m_lastCommitMs = 0.0;
     int m_totalCommits = 0;
+
+    uint64_t m_nextDialogId = 1;
+    QHash<uint64_t, std::function<void(const fyre::bridge::DialogResponse&)>> m_dialogCallbacks;
 
     // Interactive screen state
     int m_counterValue = 0;

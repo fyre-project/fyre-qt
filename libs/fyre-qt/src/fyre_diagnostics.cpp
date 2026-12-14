@@ -6,10 +6,6 @@ Q_LOGGING_CATEGORY(fyreQtLog, "fyre.qt")
 
 namespace fyre::qt {
 
-using fyre::bridge::Diagnostic;
-using fyre::bridge::DiagnosticSeverity;
-using fyre::bridge::NodeId;
-
 FyreDiagnostics& FyreDiagnostics::shared() {
     static FyreDiagnostics instance;
     return instance;
@@ -19,7 +15,7 @@ bool FyreDiagnostics::emitDiagnostic(
     DiagnosticSeverity severity,
     QAnyStringView code,
     const QString& message,
-    std::optional<NodeId> nodeId) {
+    std::optional<fyre::bridge::NodeId> nodeId) {
     return emitDiagnostic(Diagnostic{severity, code.toString(), message, nodeId});
 }
 
@@ -27,7 +23,7 @@ bool FyreDiagnostics::emitDiagnostic(const Diagnostic& diag) {
     const QString key = QStringLiteral("%1|%2|%3|%4")
                             .arg(static_cast<int>(diag.severity))
                             .arg(diag.code)
-                            .arg(diag.nodeId.has_value() ? QString::number(*diag.nodeId) : QStringLiteral("-"))
+                            .arg(diag.nodeId.has_value() ? nodeIdToString(*diag.nodeId) : QStringLiteral("-"))
                             .arg(diag.message);
 
     QVector<Sink> sinksCopy;
@@ -95,11 +91,11 @@ QVariantList FyreDiagnostics::recentDiagnosticsVariant() const {
     out.reserve(list.size());
     for (const auto& d : list) {
         out.append(QVariantMap{
-            {QStringLiteral("severity"), fyre::bridge::toWireString(d.severity)},
+            {QStringLiteral("severity"), toWireString(d.severity)},
             {QStringLiteral("code"), d.code},
             {QStringLiteral("message"), d.message},
             {QStringLiteral("nodeId"),
-             d.nodeId.has_value() ? QVariant::fromValue(static_cast<qulonglong>(*d.nodeId)) : QVariant()},
+             d.nodeId.has_value() ? QVariant(nodeIdToString(*d.nodeId)) : QVariant()},
         });
     }
     return out;

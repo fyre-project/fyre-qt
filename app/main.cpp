@@ -99,7 +99,9 @@ int main(int argc, char* argv[]) {
     const int winH = std::max(620, parser.value(heightOpt).toInt(&okH));
 
     QQmlApplicationEngine qmlEngine;
-    fyre::qt::FyreEngine::registerQmlImageProvider(&qmlEngine);
+    fyre::qt::FyreEngine::registerQmlImageProvider(
+        &qmlEngine,
+        controller.engine() != nullptr ? &controller.engine()->imageLoader() : nullptr);
 
     const bool installMacMenuBar =
 #ifdef Q_OS_MACOS

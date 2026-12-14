@@ -14,9 +14,7 @@
 
 namespace fyre::qt {
 
-using fyre::bridge::ClientProfile;
 using fyre::bridge::ColorScheme;
-using fyre::bridge::OmarchyTheme;
 using fyre::bridge::TabId;
 using fyre::bridge::UserPreferences;
 using fyre::bridge::ViewportMetrics;
@@ -94,20 +92,15 @@ void FyreEnvironmentMonitor::setHighContrast(bool highContrast) {
 
 void FyreEnvironmentMonitor::setSafeAreaInsets(
     double top,
+    double right,
     double bottom,
-    double leading,
-    double trailing,
-    double keyboardBottom) {
+    double left,
+    double keyboardHeight) {
     m_cssEnv.safeAreaTop = std::max(0.0, std::isfinite(top) ? top : 0.0);
+    m_cssEnv.safeAreaRight = std::max(0.0, std::isfinite(right) ? right : 0.0);
     m_cssEnv.safeAreaBottom = std::max(0.0, std::isfinite(bottom) ? bottom : 0.0);
-    m_cssEnv.safeAreaLeading = std::max(0.0, std::isfinite(leading) ? leading : 0.0);
-    m_cssEnv.safeAreaTrailing = std::max(0.0, std::isfinite(trailing) ? trailing : 0.0);
-    m_cssEnv.keyboardInsetBottom = std::max(0.0, std::isfinite(keyboardBottom) ? keyboardBottom : 0.0);
-    syncNow();
-}
-
-void FyreEnvironmentMonitor::setPreferredTextScale(double scale) {
-    m_cssEnv.preferredTextScale = (std::isfinite(scale) && scale > 0.25) ? std::clamp(scale, 0.5, 4.0) : 1.0;
+    m_cssEnv.safeAreaLeft = std::max(0.0, std::isfinite(left) ? left : 0.0);
+    m_cssEnv.keyboardHeight = std::max(0.0, std::isfinite(keyboardHeight) ? keyboardHeight : 0.0);
     syncNow();
 }
 
@@ -119,21 +112,23 @@ void FyreEnvironmentMonitor::handleSystemColorSchemeChanged(Qt::ColorScheme sche
         return;
     }
 
-    ClientProfile profile = m_engine->host()->clientProfile();
+    QtClientProfile profile = m_engine->clientProfile();
     if (scheme == Qt::ColorScheme::Light) {
-        profile.colorScheme = ColorScheme::Light;
-        profile.theme = OmarchyTheme::SystemLight;
+        profile.colorScheme = QStringLiteral("light");
+        profile.omarchyTheme = OmarchyTheme::SystemLight;
     } else if (scheme == Qt::ColorScheme::Dark) {
-        profile.colorScheme = ColorScheme::Dark;
-        if (profile.theme == OmarchyTheme::SystemLight) {
-            profile.theme = OmarchyTheme::TokyoNight;
+        profile.colorScheme = QStringLiteral("dark");
+        if (profile.omarchyTheme == OmarchyTheme::SystemLight) {
+            profile.omarchyTheme = OmarchyTheme::TokyoNight;
         }
     } else {
         return;
     }
 
     UserPreferences prefs;
-    prefs.colorScheme = (profile.colorScheme == ColorScheme::Dark) ? 1u : 0u;
+    prefs.colorScheme = (profile.colorScheme == QLatin1StringView("light"))
+        ? ColorScheme::Light
+        : ColorScheme::Dark;
     prefs.reducedMotion = m_reducedMotion;
     prefs.highContrast = m_highContrast;
     m_engine->host()->setPreferences(prefs);
@@ -150,44 +145,27 @@ void FyreEnvironmentMonitor::syncNow() {
         return;
     }
 
-    ClientProfile profile = m_engine->host()->clientProfile();
+    QtClientProfile profile = m_engine->clientProfile();
     profile.reducedMotion = m_reducedMotion;
-    profile.contrast = m_highContrast ? QStringLiteral("high") : QStringLiteral("normal");
-
-    const QLocale sysLocale = QLocale::system();
-    if (!sysLocale.bcp47Name().isEmpty()) {
-        profile.locale = sysLocale.bcp47Name();
-    }
-    profile.dir = (sysLocale.textDirection() == Qt::RightToLeft) ? QStringLiteral("rtl") : QStringLiteral("ltr");
-    const QByteArray tzId = QTimeZone::systemTimeZoneId();
-    if (!tzId.isEmpty()) {
-        profile.tz = QString::fromUtf8(tzId);
-    }
-    switch (sysLocale.measurementSystem()) {
-    case QLocale::ImperialUSSystem: profile.measure = QStringLiteral("us"); break;
-    case QLocale::ImperialUKSystem: profile.measure = QStringLiteral("uk"); break;
-    case QLocale::MetricSystem: default: profile.measure = QStringLiteral("metric"); break;
-    }
-    const QString tFmt = sysLocale.timeFormat(QLocale::ShortFormat);
-    profile.hourCycle = tFmt.contains(u'A', Qt::CaseInsensitive) ? QStringLiteral("h12") : QStringLiteral("h23");
+    profile.highContrast = m_highContrast;
 
     const double refreshHz = currentRefreshRateHz();
     if (m_window != nullptr) {
         const double dpr = m_window->effectiveDevicePixelRatio();
         if (std::isfinite(dpr) && dpr > 0.0) {
-            profile.scale = dpr;
+            profile.scaleFactor = dpr;
         }
-        // Only apply full-window dimensions when FyreView hasn't claimed content-stage viewport ownership.
         if (!m_stageViewportOwned) {
-            if (m_window->width() > 0) profile.width = m_window->width();
-            if (m_window->height() > 0) profile.height = m_window->height();
+            if (m_window->width() > 0) profile.viewportWidth = m_window->width();
+            if (m_window->height() > 0) profile.viewportHeight = m_window->height();
         }
     }
-    profile.orientation = (profile.width >= profile.height) ? QStringLiteral("landscape") : QStringLiteral("portrait");
 
-    // Preserve profile.colorScheme (never clobber user-selected Dark/Light theme on window resize!).
+    // Preserve concrete colorScheme (never clobber explicit user theme on resize!)
     UserPreferences prefs;
-    prefs.colorScheme = (profile.colorScheme == ColorScheme::Dark) ? 1u : 0u;
+    prefs.colorScheme = (profile.colorScheme == QLatin1StringView("light"))
+        ? ColorScheme::Light
+        : ColorScheme::Dark;
     prefs.reducedMotion = m_reducedMotion;
     prefs.highContrast = m_highContrast;
 
@@ -195,9 +173,9 @@ void FyreEnvironmentMonitor::syncNow() {
     for (TabId tid : m_engine->openTabIds()) {
         if (!m_stageViewportOwned) {
             const ViewportMetrics vp{
-                static_cast<double>(profile.width),
-                static_cast<double>(profile.height),
-                profile.scale,
+                static_cast<double>(profile.viewportWidth),
+                static_cast<double>(profile.viewportHeight),
+                profile.scaleFactor,
                 refreshHz,
             };
             m_engine->host()->setViewport(tid, vp);

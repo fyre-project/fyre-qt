@@ -8,26 +8,32 @@
 
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
 namespace fyre::showcase {
 
 using fyre::bridge::ClientProfile;
-using fyre::bridge::ColorScheme;
+using fyre::bridge::ConnectionState;
+using fyre::bridge::ControlStateSchema;
 using fyre::bridge::DialogKind;
+using fyre::bridge::DialogRequest;
 using fyre::bridge::DialogResponse;
-using fyre::bridge::FontFaceDescriptor;
 using fyre::bridge::InputEvent;
+using fyre::bridge::InputEventTag;
 using fyre::bridge::LocalVmlMockHost;
-using fyre::bridge::MockRouteResponse;
 using fyre::bridge::NodeId;
 using fyre::bridge::NodeKind;
-using fyre::bridge::OmarchyTheme;
+using fyre::bridge::ReachabilityState;
 using fyre::bridge::RenderOp;
 using fyre::bridge::SubtreeNode;
-using fyre::bridge::TargetPlatform;
+using fyre::bridge::TabId;
 using fyre::qt::FyreEngine;
 using fyre::qt::FyreNode;
 using fyre::qt::FyreTabSession;
+using fyre::qt::MemoryPressureLevel;
+using fyre::qt::QtClientProfile;
+using fyre::qt::toQString;
+using fyre::qt::toStdString;
 
 namespace {
 
@@ -41,10 +47,21 @@ std::optional<RenderOp> buildTextOpForElement(
     }
     for (NodeId cid : el->children) {
         if (const FyreNode* child = store.node(cid); child != nullptr && child->kind == NodeKind::Text) {
-            return RenderOp::setText(cid, newText);
+            return RenderOp::setText(cid, toStdString(newText));
         }
     }
-    return RenderOp::setAttribute(el->id, QStringLiteral("text"), newText);
+    return RenderOp::setAttribute(el->id, "text", toStdString(newText));
+}
+
+std::optional<RenderOp> buildControlStateOpForElement(
+    const fyre::qt::FyreStore& store,
+    QStringView htmlId,
+    const fyre::bridge::ControlState& state) {
+    const FyreNode* el = store.findByElementId(htmlId);
+    if (el == nullptr) {
+        return std::nullopt;
+    }
+    return RenderOp::setControlState(el->id, state, 0);
 }
 
 std::optional<RenderOp> buildAttrOpForElement(
@@ -56,7 +73,7 @@ std::optional<RenderOp> buildAttrOpForElement(
     if (el == nullptr) {
         return std::nullopt;
     }
-    return RenderOp::setAttribute(el->id, attrName, attrValue);
+    return RenderOp::setAttribute(el->id, toStdString(attrName), toStdString(attrValue));
 }
 
 void appendHtmlEscaped(QString& out, QStringView text) {
@@ -136,7 +153,6 @@ QString highlightVmlSinglePass(
             continue;
         }
 
-        // XML comment: <!-- ... -->
         if (src.mid(i).startsWith(QLatin1StringView("<!--"))) {
             const qsizetype end = src.indexOf(QLatin1StringView("-->"), i + 4);
             const qsizetype stop = (end >= 0) ? (end + 3) : n;
@@ -145,7 +161,6 @@ QString highlightVmlSinglePass(
             continue;
         }
 
-        // CDATA section: <![CDATA[ ... ]]>
         if (src.mid(i).startsWith(QLatin1StringView("<![CDATA["))) {
             appendHighlightedSpan(out, mutedStyle, src.mid(i, 9));
             i += 9;
@@ -161,7 +176,6 @@ QString highlightVmlSinglePass(
             continue;
         }
 
-        // Doctype / declaration: <!doctype ...>
         if (i + 1 < n && src[i + 1] == u'!') {
             const qsizetype end = src.indexOf(u'>', i + 2);
             const qsizetype stop = (end >= 0) ? (end + 1) : n;
@@ -170,7 +184,6 @@ QString highlightVmlSinglePass(
             continue;
         }
 
-        // Processing instruction: <? ... ?>
         if (i + 1 < n && src[i + 1] == u'?') {
             const qsizetype end = src.indexOf(QLatin1StringView("?>"), i + 2);
             const qsizetype stop = (end >= 0) ? (end + 2) : n;
@@ -179,7 +192,6 @@ QString highlightVmlSinglePass(
             continue;
         }
 
-        // Opening or closing element tag: <Tag attr="val"> or </Tag>
         if (i + 1 < n && src[i + 1] == u'/') {
             out.append(QLatin1StringView("&lt;/"));
             i += 2;
@@ -196,7 +208,6 @@ QString highlightVmlSinglePass(
             appendHighlightedSpan(out, tagStyle, src.mid(nameStart, i - nameStart));
         }
 
-        // Parse attributes cleanly until '>'
         while (i < n) {
             const QChar ch = src[i];
             if (ch == u'>') {
@@ -406,12 +417,22 @@ QString highlightJsonSinglePass(
 
 ShowcaseController::ShowcaseController(QObject* parent)
     : QObject(parent)
-    , m_host(std::make_unique<LocalVmlMockHost>(ClientProfile::omarchyDefault()))
+    , m_host(std::make_unique<LocalVmlMockHost>("qt"))
     , m_engine(std::make_unique<FyreEngine>(m_host.get())) {
     registerAllRoutesAndStylesheets();
 
-    m_host->setInputHandler([this](const InputEvent& event) {
+    m_host->setInputHook([this](TabId, const InputEvent& event) {
         handleInputEvent(event);
+    });
+    m_host->setDialogHook([this](uint64_t requestId, const DialogResponse& response) {
+        const auto it = m_dialogCallbacks.find(requestId);
+        if (it != m_dialogCallbacks.end()) {
+            auto cb = std::move(it.value());
+            m_dialogCallbacks.erase(it);
+            if (cb) {
+                cb(response);
+            }
+        }
     });
 
     m_session = m_engine->createSession();
@@ -440,6 +461,7 @@ ShowcaseController::ShowcaseController(QObject* parent)
 }
 
 ShowcaseController::~ShowcaseController() {
+    m_dialogCallbacks.clear();
     m_engine.reset();
     m_host.reset();
 }
@@ -459,7 +481,7 @@ QString ShowcaseController::activeRouteSubtitle() const {
 }
 
 QString ShowcaseController::targetPlatform() const {
-    return fyre::bridge::toWireString(m_host->clientProfile().target);
+    return m_engine != nullptr ? m_engine->clientProfile().target : QStringLiteral("omarchy");
 }
 
 QString ShowcaseController::qtVssSource() const {
@@ -479,28 +501,37 @@ bool ShowcaseController::reducedMotion() const {
 }
 
 bool ShowcaseController::simulatedOffline() const {
-    return m_host->isSimulatedOffline();
+    return m_host != nullptr && m_host->isSimulatedOffline();
 }
 
 void ShowcaseController::registerAllRoutesAndStylesheets() {
-    m_host->registerStylesheet(
-        QStringLiteral("/styles/tokens.vss"),
-        QStringLiteral("text/qt+vss"),
-        ShowcaseDocuments::tokensVss());
+    (void)m_host->registerStylesheet(
+        "/styles/tokens.vss",
+        "text/qt+vss",
+        toStdString(ShowcaseDocuments::tokensVss()),
+        true);
 
-    m_host->registerStylesheet(
-        QStringLiteral("/styles/qt.vss"),
-        QStringLiteral("text/qt+vss"),
-        ShowcaseDocuments::qtVss());
+    (void)m_host->registerStylesheet(
+        "/styles/qt.vss",
+        "text/qt+vss",
+        toStdString(ShowcaseDocuments::qtVss()),
+        true);
 
     auto registerShowcasePath = [this](const QString& path) {
-        m_host->registerRoute(path, [this, path](const ClientProfile& profile) {
-            const int depth = m_session != nullptr ? std::max(1, m_session->historyDepth()) : 1;
-            const QString vml = ShowcaseDocuments::vmlForRoute(path, profile, depth);
-            m_currentVmlSource = vml;
-            emit sourceChanged();
-            return MockRouteResponse::ok(vml, QStringLiteral("text/qt+vml"), true);
-        });
+        (void)m_host->registerDynamicRoute(
+            toStdString(path),
+            [this, path](std::string_view, std::string_view, const ClientProfile&) -> std::string {
+                const int depth = m_session != nullptr ? std::max(1, m_session->historyDepth()) : 1;
+                const QtClientProfile profile = m_engine != nullptr ? m_engine->clientProfile() : QtClientProfile{};
+                const QString vml = ShowcaseDocuments::vmlForRoute(path, profile, depth);
+                m_currentVmlSource = vml;
+                if (m_engine != nullptr) {
+                    (void)m_engine->ingestLifecycleVml(QStringLiteral("https://fyre.local") + path, vml);
+                }
+                emit sourceChanged();
+                return toStdString(vml);
+            },
+            true);
     };
 
     for (const auto& route : allShowcaseRoutes()) {
@@ -510,18 +541,37 @@ void ShowcaseController::registerAllRoutesAndStylesheets() {
     registerShowcasePath(QStringLiteral("/navigation/detail/2"));
 
     // Uncached lifecycle probe route for offline cache-miss demo.
-    m_host->registerRoute(QStringLiteral("/lifecycle/uncached"), [](const ClientProfile&) {
-        return MockRouteResponse::ok(
-            QStringLiteral(
-                "<!doctype qt+vml><vml><body><Card><Text>Live uncached route reached!</Text></Card></body></vml>"),
-            QStringLiteral("text/qt+vml"),
-            false);
-    });
+    (void)m_host->registerRoute(
+        "/lifecycle/uncached",
+        "<!doctype qt+vml><vml><body><Card><Text>Live uncached route reached!</Text></Card></body></vml>",
+        false);
 
     // Dedicated HTTP 503 failure route for lifecycle Error Replace template demo.
-    m_host->registerRoute(QStringLiteral("/lifecycle/error-503"), [](const ClientProfile&) {
-        return MockRouteResponse::serviceUnavailable();
-    });
+    (void)m_host->registerFailingRoute(
+        "/lifecycle/error-503",
+        503,
+        "Service Unavailable",
+        false);
+}
+
+void ShowcaseController::requestDialog(
+    TabId tabId,
+    DialogKind kind,
+    const QString& title,
+    const QString& message,
+    const QString& defaultText,
+    std::function<void(const DialogResponse&)> callback) {
+    const uint64_t reqId = m_nextDialogId++;
+    if (callback) {
+        m_dialogCallbacks.insert(reqId, std::move(callback));
+    }
+    DialogRequest req;
+    req.id = reqId;
+    req.tabId = tabId;
+    req.kind = kind;
+    req.message = toStdString(title.isEmpty() ? message : (title + QStringLiteral("\n") + message));
+    req.defaultText = toStdString(defaultText);
+    m_host->emitDialog(req);
 }
 
 void ShowcaseController::selectRoute(const QString& path) {
@@ -529,20 +579,17 @@ void ShowcaseController::selectRoute(const QString& path) {
         return;
     }
 
-    // Ensure clean online state when jumping between top-level showcase routes from the rail.
     if (!path.startsWith(QLatin1StringView("/lifecycle/"))) {
         if (m_host->isSimulatedOffline()) {
-            m_host->setSimulatedOffline(false);
-            emit lifecycleStateChanged();
+            setSimulatedOffline(false);
         }
-        m_host->clearAllSimulatedStatusOverrides();
     }
 
     m_activeRoutePath = path;
     m_injectedFaultIds.clear();
     m_navModalOpen = false;
 
-    m_host->navigate(static_cast<fyre::bridge::TabId>(m_session->tabId()), path);
+    m_host->navigate(m_session->rawTabId(), toStdString(path));
 
     if (path == QLatin1StringView("/counter")) {
         syncCounterNodes();
@@ -567,7 +614,7 @@ void ShowcaseController::selectRoute(const QString& path) {
 
 void ShowcaseController::reloadCurrent() {
     if (m_session != nullptr) {
-        m_host->reload(static_cast<fyre::bridge::TabId>(m_session->tabId()));
+        m_host->reload(m_session->rawTabId());
     }
 }
 
@@ -579,50 +626,60 @@ void ShowcaseController::setTheme(const QString& themeId) {
 }
 
 void ShowcaseController::setTargetPlatform(const QString& target) {
-    const auto parsed = fyre::bridge::targetPlatformFromString(target);
-    if (!parsed.has_value()) {
-        return;
-    }
+    const QString key = target.trimmed().toLower();
+    QtClientProfile profile = m_engine->clientProfile();
 
-    ClientProfile profile = m_host->clientProfile();
-    profile.target = *parsed;
-
-    switch (*parsed) {
-    case TargetPlatform::Omarchy:
+    if (key == QLatin1StringView("omarchy")) {
+        profile.target = QStringLiteral("omarchy");
+        profile.platform = fyre::qt::TargetPlatform::LinuxWayland;
+        profile.desktopEnvironment = QStringLiteral("hyprland");
         profile.compositor = QStringLiteral("hyprland");
         profile.tiling = true;
         profile.osVersion = QStringLiteral("omarchy-4");
-        break;
-    case TargetPlatform::Kde:
+    } else if (key == QLatin1StringView("kde")) {
+        profile.target = QStringLiteral("kde");
+        profile.platform = fyre::qt::TargetPlatform::LinuxWayland;
+        profile.desktopEnvironment = QStringLiteral("kde");
         profile.compositor = QStringLiteral("kwin");
         profile.tiling = false;
         profile.osVersion = QStringLiteral("plasma-6.3");
-        break;
-    case TargetPlatform::Gnome:
+    } else if (key == QLatin1StringView("gnome")) {
+        profile.target = QStringLiteral("gnome");
+        profile.platform = fyre::qt::TargetPlatform::LinuxWayland;
+        profile.desktopEnvironment = QStringLiteral("gnome");
         profile.compositor = QStringLiteral("mutter");
         profile.tiling = false;
         profile.osVersion = QStringLiteral("gnome-48");
-        break;
-    case TargetPlatform::Wayland:
+    } else if (key == QLatin1StringView("wayland")) {
+        profile.target = QStringLiteral("wayland");
+        profile.platform = fyre::qt::TargetPlatform::LinuxWayland;
+        profile.desktopEnvironment = QStringLiteral("wayland");
         profile.compositor = QStringLiteral("wayland-generic");
         profile.tiling = true;
         profile.osVersion = QStringLiteral("linux-wayland");
-        break;
-    case TargetPlatform::MacOS:
+    } else if (key == QLatin1StringView("macos")) {
+        profile.target = QStringLiteral("macos");
+        profile.platform = fyre::qt::TargetPlatform::MacOS;
+        profile.desktopEnvironment = QStringLiteral("macos");
         profile.compositor = QStringLiteral("quartz");
         profile.tiling = false;
         profile.osVersion = QStringLiteral("macos-15");
-        break;
-    case TargetPlatform::Windows:
+    } else if (key == QLatin1StringView("windows")) {
+        profile.target = QStringLiteral("windows");
+        profile.platform = fyre::qt::TargetPlatform::Windows;
+        profile.desktopEnvironment = QStringLiteral("windows");
         profile.compositor = QStringLiteral("dwm");
         profile.tiling = false;
         profile.osVersion = QStringLiteral("windows-11");
-        break;
-    case TargetPlatform::Embedded:
+    } else if (key == QLatin1StringView("embedded")) {
+        profile.target = QStringLiteral("embedded");
+        profile.platform = fyre::qt::TargetPlatform::LinuxWayland;
+        profile.desktopEnvironment = QStringLiteral("embedded");
         profile.compositor = QStringLiteral("eglfs");
         profile.tiling = true;
         profile.osVersion = QStringLiteral("qt-embedded-6.12");
-        break;
+    } else {
+        return;
     }
 
     m_engine->setClientProfile(profile);
@@ -634,9 +691,9 @@ void ShowcaseController::setTargetPlatform(const QString& target) {
 void ShowcaseController::setSimulatedOffline(bool offline) {
     m_host->setSimulatedOffline(offline);
     if (m_engine != nullptr && m_engine->networkMonitor() != nullptr) {
-        fyre::bridge::ReachabilityState rs;
+        ReachabilityState rs;
         rs.isConnected = !offline;
-        rs.interfaceKind = offline ? QStringLiteral("none") : QStringLiteral("wifi");
+        rs.interfaceKind = offline ? "none" : "wifi";
         m_engine->networkMonitor()->setSimulatedReachability(rs);
     }
     emit lifecycleStateChanged();
@@ -647,37 +704,35 @@ void ShowcaseController::simulateLifecycleState(const QString& state) {
         return;
     }
     const QString s = state.trimmed().toLower();
-    const auto tabId = static_cast<fyre::bridge::TabId>(m_session->tabId());
+    const TabId tabId = m_session->rawTabId();
 
     if (s == QLatin1StringView("online")) {
         setSimulatedOffline(false);
-        m_host->clearAllSimulatedStatusOverrides();
-        const QString curPath = m_host->currentPath(tabId);
+        const QString curPath = m_session->currentUrl();
         if (curPath == QLatin1StringView("/lifecycle/error-503")
             || curPath == QLatin1StringView("/lifecycle/uncached")) {
-            if (m_host->canGoBack(tabId)) {
-                m_host->goBack(tabId);
+            if (m_session->canGoBack()) {
+                m_session->goBack();
             } else {
-                m_host->navigate(tabId, QStringLiteral("/lifecycle"));
+                m_host->navigate(tabId, "/lifecycle");
             }
         } else {
             m_host->reload(tabId);
         }
     } else if (s == QLatin1StringView("offline")) {
         setSimulatedOffline(true);
-        m_host->navigate(tabId, QStringLiteral("/lifecycle/uncached"));
+        m_host->navigate(tabId, "/lifecycle/uncached");
     } else if (s == QLatin1StringView("connecting")) {
-        m_host->simulateConnectionState(tabId, fyre::bridge::ConnectionState::Connecting);
+        m_host->simulateConnectionState(tabId, ConnectionState::connecting());
     } else if (s == QLatin1StringView("error-503")) {
         setSimulatedOffline(false);
-        m_host->setSimulatedStatusOverride(QStringLiteral("/lifecycle/error-503"), 503);
-        m_host->navigate(tabId, QStringLiteral("/lifecycle/error-503"));
+        m_host->navigate(tabId, "/lifecycle/error-503");
     } else if (s == QLatin1StringView("launch")) {
-        m_host->simulateConnectionState(tabId, fyre::bridge::ConnectionState::Launch);
+        m_host->simulateConnectionState(tabId, ConnectionState::launch());
     } else if (s == QLatin1StringView("pressure-warning")) {
-        m_engine->handleMemoryPressure(fyre::bridge::MemoryPressureLevel::Warning);
+        m_engine->handleMemoryPressure(MemoryPressureLevel::Warning);
     } else if (s == QLatin1StringView("pressure-critical")) {
-        m_engine->handleMemoryPressure(fyre::bridge::MemoryPressureLevel::Critical);
+        m_engine->handleMemoryPressure(MemoryPressureLevel::Critical);
     }
     emit lifecycleStateChanged();
 }
@@ -732,13 +787,13 @@ bool ShowcaseController::copySourceToClipboard(const QString& text) const {
     const QString payload = QString::fromUtf8(
         QJsonDocument(QJsonObject{{QStringLiteral("text"), text}}).toJson(QJsonDocument::Compact));
     const QString result = m_engine->capabilities().invokeJson(
-        QStringLiteral("fyre.clipboard"), QStringLiteral("writeText"), payload);
+        QStringLiteral("fyre.clipboard"), QStringLiteral("write"), payload);
     return result.contains(QLatin1StringView("\"ok\":true"));
 }
 
 void ShowcaseController::syncDesktopNativeRoute() {
     if (m_session != nullptr && m_activeRoutePath == QLatin1StringView("/desktop-native")) {
-        m_host->reload(static_cast<fyre::bridge::TabId>(m_session->tabId()));
+        m_host->reload(m_session->rawTabId());
     }
 }
 
@@ -747,28 +802,40 @@ void ShowcaseController::syncGraphicsControls() {
         return;
     }
     const auto& store = m_session->store();
-    QVector<RenderOp> ops;
+    std::vector<RenderOp> ops;
 
     if (auto op = buildAttrOpForElement(store, u"gfx-picker", QStringLiteral("selection"), m_gfxRenderer)) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
+    }
+    if (auto op = buildControlStateOpForElement(store, u"gfx-picker", fyre::bridge::ControlState::selection({toStdString(m_gfxRenderer)}))) {
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildAttrOpForElement(store, u"gfx-date", QStringLiteral("value"), m_gfxDate)) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
+    }
+    if (auto op = buildControlStateOpForElement(store, u"gfx-date", fyre::bridge::ControlState::date(toStdString(m_gfxDate)))) {
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildAttrOpForElement(store, u"gfx-color", QStringLiteral("value"), m_gfxColor)) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
+    }
+    if (auto op = buildControlStateOpForElement(store, u"gfx-color", fyre::bridge::ControlState::color(toStdString(m_gfxColor)))) {
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildAttrOpForElement(store, u"gfx-stepper", QStringLiteral("value"), QString::number(m_gfxWorkers))) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
+    }
+    if (auto op = buildControlStateOpForElement(store, u"gfx-stepper", fyre::bridge::ControlState::numeric(static_cast<double>(m_gfxWorkers)))) {
+        ops.push_back(std::move(*op));
     }
     const QString summary = QStringLiteral("renderer=%1 | date=%2 | swatch=%3 | workers=%4")
                                 .arg(m_gfxRenderer, m_gfxDate, m_gfxColor)
                                 .arg(m_gfxWorkers);
     if (auto op = buildTextOpForElement(store, u"gfx-controls-echo", summary)) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
-    if (!ops.isEmpty()) {
-        m_host->emitOps(static_cast<fyre::bridge::TabId>(m_session->tabId()), ops);
+    if (!ops.empty()) {
+        (void)m_host->emitOps(m_session->rawTabId(), ops);
     }
 }
 
@@ -777,20 +844,20 @@ void ShowcaseController::syncControlsButtons() {
         return;
     }
     const auto& store = m_session->store();
-    QVector<RenderOp> ops;
+    std::vector<RenderOp> ops;
 
     if (auto op = buildTextOpForElement(
             store, u"ctrl-btn-badge", QStringLiteral("%1 CLICKS").arg(m_controlsBtnClicks))) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
     const QString status = m_controlsBtnClicks > 0
         ? QStringLiteral("Last activated: %1 (%2 total)").arg(m_controlsLastBtn).arg(m_controlsBtnClicks)
         : QStringLiteral("Click any button variant to dispatch Activate.");
     if (auto op = buildTextOpForElement(store, u"ctrl-btn-status", status)) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
-    if (!ops.isEmpty()) {
-        m_host->emitOps(static_cast<fyre::bridge::TabId>(m_session->tabId()), ops);
+    if (!ops.empty()) {
+        (void)m_host->emitOps(m_session->rawTabId(), ops);
     }
 }
 
@@ -798,8 +865,10 @@ void ShowcaseController::emitTextUpdate(QStringView elementId, const QString& ne
     if (m_session == nullptr) {
         return;
     }
-    if (const auto op = buildTextOpForElement(m_session->store(), elementId, newText); op.has_value()) {
-        m_host->emitOps(static_cast<fyre::bridge::TabId>(m_session->tabId()), {*op});
+    if (auto op = buildTextOpForElement(m_session->store(), elementId, newText); op.has_value()) {
+        std::vector<RenderOp> ops;
+        ops.push_back(std::move(*op));
+        (void)m_host->emitOps(m_session->rawTabId(), ops);
     }
 }
 
@@ -810,8 +879,10 @@ void ShowcaseController::emitAttributeUpdate(
     if (m_session == nullptr) {
         return;
     }
-    if (const auto op = buildAttrOpForElement(m_session->store(), elementId, attrName, attrValue); op.has_value()) {
-        m_host->emitOps(static_cast<fyre::bridge::TabId>(m_session->tabId()), {*op});
+    if (auto op = buildAttrOpForElement(m_session->store(), elementId, attrName, attrValue); op.has_value()) {
+        std::vector<RenderOp> ops;
+        ops.push_back(std::move(*op));
+        (void)m_host->emitOps(m_session->rawTabId(), ops);
     }
 }
 
@@ -823,7 +894,7 @@ bool ShowcaseController::activateElementById(QStringView htmlId) {
     if (node == nullptr) {
         return false;
     }
-    m_session->activate(static_cast<qulonglong>(node->id));
+    m_session->activate(node->id);
     return true;
 }
 
@@ -835,7 +906,7 @@ bool ShowcaseController::editControlById(QStringView htmlId, const QString& kind
     if (node == nullptr) {
         return false;
     }
-    m_session->editControl(static_cast<qulonglong>(node->id), kind, value);
+    m_session->editControl(node->id, kind, value);
     return true;
 }
 
@@ -844,24 +915,24 @@ void ShowcaseController::syncCounterNodes() {
         return;
     }
     const auto& store = m_session->store();
-    QVector<RenderOp> ops;
+    std::vector<RenderOp> ops;
 
     if (auto op = buildAttrOpForElement(store, u"counter-animated", QStringLiteral("value"), QString::number(m_counterValue))) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildTextOpForElement(store, u"counter-value-text", QStringLiteral("Value: %1").arg(m_counterValue))) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildTextOpForElement(store, u"counter-ops-text", QString::number(m_counterOps))) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
     const QString status = m_counterValue > 0 ? QStringLiteral("POSITIVE")
         : (m_counterValue < 0 ? QStringLiteral("NEGATIVE") : QStringLiteral("IDLE"));
     if (auto op = buildTextOpForElement(store, u"counter-status-badge", status)) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
-    if (!ops.isEmpty()) {
-        m_host->emitOps(static_cast<fyre::bridge::TabId>(m_session->tabId()), ops);
+    if (!ops.empty()) {
+        (void)m_host->emitOps(m_session->rawTabId(), ops);
     }
 }
 
@@ -885,16 +956,16 @@ void ShowcaseController::syncVssDemoNodes() {
         badges.append(QStringLiteral("RESET"));
     }
 
-    QVector<RenderOp> ops;
+    std::vector<RenderOp> ops;
     if (auto op = buildAttrOpForElement(store, u"vss-target-card", QStringLiteral("class"), classes.join(u' '))) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
     const QString badgeLabel = badges.isEmpty() ? QStringLiteral("DEFAULT") : badges.join(QStringLiteral(" + "));
     if (auto op = buildTextOpForElement(store, u"vss-state-badge", badgeLabel)) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
-    if (!ops.isEmpty()) {
-        m_host->emitOps(static_cast<fyre::bridge::TabId>(m_session->tabId()), ops);
+    if (!ops.empty()) {
+        (void)m_host->emitOps(m_session->rawTabId(), ops);
     }
 }
 
@@ -903,45 +974,78 @@ void ShowcaseController::syncFormSummary() {
         return;
     }
     const auto& store = m_session->store();
-    QVector<RenderOp> ops;
+    std::vector<RenderOp> ops;
 
     if (auto op = buildAttrOpForElement(store, u"form-name", QStringLiteral("value"), m_formName)) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
+    }
+    if (auto op = buildControlStateOpForElement(store, u"form-name", fyre::bridge::ControlState::text(toStdString(m_formName)))) {
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildAttrOpForElement(store, u"form-pass", QStringLiteral("value"), m_formPassphrase)) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
+    }
+    if (auto op = buildControlStateOpForElement(store, u"form-pass", fyre::bridge::ControlState::text(toStdString(m_formPassphrase)))) {
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildAttrOpForElement(store, u"form-notes", QStringLiteral("value"), m_formNotes)) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
+    }
+    if (auto op = buildControlStateOpForElement(store, u"form-notes", fyre::bridge::ControlState::text(toStdString(m_formNotes)))) {
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildAttrOpForElement(store, u"form-layer-shell", QStringLiteral("checked"),
             m_formLayerShell ? QStringLiteral("true") : QStringLiteral("false"))) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
+    }
+    if (auto op = buildControlStateOpForElement(store, u"form-layer-shell", fyre::bridge::ControlState::checked(m_formLayerShell))) {
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildAttrOpForElement(store, u"form-reconnect", QStringLiteral("checked"),
             m_formAutoReconnect ? QStringLiteral("true") : QStringLiteral("false"))) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
+    if (auto op = buildControlStateOpForElement(store, u"form-reconnect", fyre::bridge::ControlState::checked(m_formAutoReconnect))) {
+        ops.push_back(std::move(*op));
+    }
+    const bool isTokyo = (m_formPreset == QLatin1StringView("Tokyo Night"));
+    const bool isCat = (m_formPreset == QLatin1StringView("Catppuccin"));
+    const bool isNord = (m_formPreset == QLatin1StringView("Nord"));
     if (auto op = buildAttrOpForElement(store, u"form-radio-tokyo", QStringLiteral("checked"),
-            m_formPreset == QLatin1StringView("Tokyo Night") ? QStringLiteral("true") : QStringLiteral("false"))) {
-        ops.append(*op);
+            isTokyo ? QStringLiteral("true") : QStringLiteral("false"))) {
+        ops.push_back(std::move(*op));
+    }
+    if (auto op = buildControlStateOpForElement(store, u"form-radio-tokyo", fyre::bridge::ControlState::checked(isTokyo))) {
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildAttrOpForElement(store, u"form-radio-cat", QStringLiteral("checked"),
-            m_formPreset == QLatin1StringView("Catppuccin") ? QStringLiteral("true") : QStringLiteral("false"))) {
-        ops.append(*op);
+            isCat ? QStringLiteral("true") : QStringLiteral("false"))) {
+        ops.push_back(std::move(*op));
+    }
+    if (auto op = buildControlStateOpForElement(store, u"form-radio-cat", fyre::bridge::ControlState::checked(isCat))) {
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildAttrOpForElement(store, u"form-radio-nord", QStringLiteral("checked"),
-            m_formPreset == QLatin1StringView("Nord") ? QStringLiteral("true") : QStringLiteral("false"))) {
-        ops.append(*op);
+            isNord ? QStringLiteral("true") : QStringLiteral("false"))) {
+        ops.push_back(std::move(*op));
+    }
+    if (auto op = buildControlStateOpForElement(store, u"form-radio-nord", fyre::bridge::ControlState::checked(isNord))) {
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildAttrOpForElement(store, u"form-opacity", QStringLiteral("value"), QString::number(m_formOpacity))) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
+    }
+    if (auto op = buildControlStateOpForElement(store, u"form-opacity", fyre::bridge::ControlState::numeric(static_cast<double>(m_formOpacity)))) {
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildTextOpForElement(store, u"form-opacity-badge", QStringLiteral("%1%").arg(m_formOpacity))) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildAttrOpForElement(store, u"form-threads", QStringLiteral("value"), QString::number(m_formThreads))) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
+    }
+    if (auto op = buildControlStateOpForElement(store, u"form-threads", fyre::bridge::ControlState::numeric(static_cast<double>(m_formThreads)))) {
+        ops.push_back(std::move(*op));
     }
 
     const QString summary = QStringLiteral(
@@ -954,11 +1058,11 @@ void ShowcaseController::syncFormSummary() {
                                 .arg(m_formOpacity)
                                 .arg(m_formThreads);
     if (auto op = buildTextOpForElement(store, u"form-echo-code", summary)) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
 
-    if (!ops.isEmpty()) {
-        m_host->emitOps(static_cast<fyre::bridge::TabId>(m_session->tabId()), ops);
+    if (!ops.empty()) {
+        (void)m_host->emitOps(m_session->rawTabId(), ops);
     }
 }
 
@@ -967,29 +1071,29 @@ void ShowcaseController::syncIndicatorNodes() {
         return;
     }
     const auto& store = m_session->store();
-    QVector<RenderOp> ops;
+    std::vector<RenderOp> ops;
 
     const int pct = static_cast<int>(std::lround(m_progressValue * 100.0));
     if (auto op = buildAttrOpForElement(store, u"ind-progress-bar", QStringLiteral("value"), QString::number(m_progressValue, 'f', 2))) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildTextOpForElement(store, u"ind-progress-badge", QStringLiteral("%1%").arg(pct))) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildAttrOpForElement(store, u"ind-busy", QStringLiteral("running"),
             m_busyRunning ? QStringLiteral("true") : QStringLiteral("false"))) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildTextOpForElement(store, u"ind-busy-label",
             m_busyRunning ? QStringLiteral("Status: Running") : QStringLiteral("Status: Paused"))) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildTextOpForElement(store, u"ind-toggle-busy",
             m_busyRunning ? QStringLiteral("Pause") : QStringLiteral("Resume"))) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
-    if (!ops.isEmpty()) {
-        m_host->emitOps(static_cast<fyre::bridge::TabId>(m_session->tabId()), ops);
+    if (!ops.empty()) {
+        (void)m_host->emitOps(m_session->rawTabId(), ops);
     }
 }
 
@@ -998,12 +1102,12 @@ void ShowcaseController::syncCollectionFilter() {
         return;
     }
     const auto& store = m_session->store();
-    QVector<RenderOp> ops;
+    std::vector<RenderOp> ops;
 
     auto setTab = [&](QStringView id, bool checked) {
         if (auto op = buildAttrOpForElement(store, id, QStringLiteral("checked"),
                 checked ? QStringLiteral("true") : QStringLiteral("false"))) {
-            ops.append(*op);
+            ops.push_back(std::move(*op));
         }
     };
     setTab(u"col-tab-all", m_collectionFilter == QLatin1StringView("all"));
@@ -1028,16 +1132,16 @@ void ShowcaseController::syncCollectionFilter() {
         }
         if (auto op = buildAttrOpForElement(store, id, QStringLiteral("style"),
                 show ? QStringLiteral("visible(true);") : QStringLiteral("visible(false);"))) {
-            ops.append(*op);
+            ops.push_back(std::move(*op));
         }
     }
 
     if (auto op = buildTextOpForElement(store, u"col-count-badge", QStringLiteral("%1 ITEMS").arg(visibleCount))) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
 
-    if (!ops.isEmpty()) {
-        m_host->emitOps(static_cast<fyre::bridge::TabId>(m_session->tabId()), ops);
+    if (!ops.empty()) {
+        (void)m_host->emitOps(m_session->rawTabId(), ops);
     }
 }
 
@@ -1046,52 +1150,52 @@ void ShowcaseController::syncAnimationNodes() {
         return;
     }
     const auto& store = m_session->store();
-    QVector<RenderOp> ops;
+    std::vector<RenderOp> ops;
 
     const QString targetX = m_raceActive ? QStringLiteral("1.0") : QStringLiteral("0.0");
     if (auto op = buildAttrOpForElement(store, u"anim-box-spring", QStringLiteral("offsetX"), targetX)) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildAttrOpForElement(store, u"anim-box-cubic", QStringLiteral("offsetX"), targetX)) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildAttrOpForElement(store, u"anim-box-linear", QStringLiteral("offsetX"), targetX)) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildTextOpForElement(store, u"anim-race-toggle",
             m_raceActive ? QStringLiteral("Reset Race") : QStringLiteral("Run Race"))) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildAttrOpForElement(store, u"anim-phase", QStringLiteral("running"),
             m_phaseRunning ? QStringLiteral("true") : QStringLiteral("false"))) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildTextOpForElement(store, u"anim-phase-toggle",
             m_phaseRunning ? QStringLiteral("Pause Loop") : QStringLiteral("Resume Loop"))) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildAttrOpForElement(store, u"anim-counter", QStringLiteral("value"), QString::number(m_animCounterVal))) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildAttrOpForElement(store, u"anim-flip-box", QStringLiteral("targetRotation"),
             m_cardFlipped ? QStringLiteral("180") : QStringLiteral("0"))) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildAttrOpForElement(store, u"anim-flip-box", QStringLiteral("targetScale"),
             m_cardFlipped ? QStringLiteral("1.12") : QStringLiteral("1.0"))) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildAttrOpForElement(store, u"anim-drawer", QStringLiteral("shown"),
             m_drawerExpanded ? QStringLiteral("true") : QStringLiteral("false"))) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildTextOpForElement(store, u"anim-drawer-toggle",
             m_drawerExpanded ? QStringLiteral("Collapse") : QStringLiteral("Expand"))) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
 
-    if (!ops.isEmpty()) {
-        m_host->emitOps(static_cast<fyre::bridge::TabId>(m_session->tabId()), ops);
+    if (!ops.empty()) {
+        (void)m_host->emitOps(m_session->rawTabId(), ops);
     }
 }
 
@@ -1104,24 +1208,24 @@ void ShowcaseController::syncResiliencyFeed() {
     lines.reserve(diags.size());
     for (const auto& d : diags) {
         lines.append(QStringLiteral("[%1] %2: %3")
-                         .arg(fyre::bridge::toWireString(d.severity).toUpper(), d.code, d.message));
+                         .arg(fyre::qt::toWireString(d.severity).toUpper(), d.code, d.message));
     }
     const QString logText = lines.isEmpty() ? QStringLiteral("No diagnostics recorded.") : lines.join(u'\n');
     const QString badgeText = QStringLiteral("%1 DIAGNOSTICS").arg(diags.size());
 
-    QVector<RenderOp> ops;
+    std::vector<RenderOp> ops;
     if (auto op = buildTextOpForElement(m_session->store(), u"res-diag-badge", badgeText)) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildAttrOpForElement(m_session->store(), u"res-diag-badge", QStringLiteral("variant"),
             diags.isEmpty() ? QStringLiteral("success") : QStringLiteral("warning"))) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
     if (auto op = buildTextOpForElement(m_session->store(), u"res-diag-log", logText)) {
-        ops.append(*op);
+        ops.push_back(std::move(*op));
     }
-    if (!ops.isEmpty()) {
-        m_host->emitOps(static_cast<fyre::bridge::TabId>(m_session->tabId()), ops);
+    if (!ops.empty()) {
+        (void)m_host->emitOps(m_session->rawTabId(), ops);
     }
 }
 
@@ -1129,7 +1233,7 @@ void ShowcaseController::runBenchmarkBurst() {
     if (m_session == nullptr) {
         return;
     }
-    const auto tabId = static_cast<fyre::bridge::TabId>(m_session->tabId());
+    const TabId tabId = m_session->rawTabId();
     ++m_benchRuns;
 
     // 10 commits x 20 atomic SetText ops = 200 live RenderCommit ops across 20 rows!
@@ -1140,7 +1244,7 @@ void ShowcaseController::runBenchmarkBurst() {
     totalTimer.start();
 
     for (int wave = 1; wave <= 10; ++wave) {
-        QVector<RenderOp> ops;
+        std::vector<RenderOp> ops;
         ops.reserve(20);
         for (int row = 0; row < 20; ++row) {
             const QString id = QStringLiteral("bench-row-%1").arg(row);
@@ -1151,12 +1255,12 @@ void ShowcaseController::runBenchmarkBurst() {
                                      .arg(wave)
                                      .arg(totalMut);
             if (auto op = buildTextOpForElement(m_session->store(), id, text)) {
-                ops.append(*op);
+                ops.push_back(std::move(*op));
             }
         }
         QElapsedTimer waveTimer;
         waveTimer.start();
-        m_host->emitOps(tabId, ops);
+        (void)m_host->emitOps(tabId, ops);
         commitDurationsMs.append(static_cast<double>(waveTimer.nsecsElapsed()) / 1'000'000.0);
     }
 
@@ -1167,18 +1271,18 @@ void ShowcaseController::runBenchmarkBurst() {
         commitDurationsMs.size() - 1,
         static_cast<qsizetype>(std::ceil(static_cast<double>(commitDurationsMs.size()) * 0.95)) - 1))];
 
-    QVector<RenderOp> summaryOps;
+    std::vector<RenderOp> summaryOps;
     if (auto op = buildTextOpForElement(m_session->store(), u"bench-p50", QStringLiteral("%1 ms").arg(m_benchP50Ms, 0, 'f', 2))) {
-        summaryOps.append(*op);
+        summaryOps.push_back(std::move(*op));
     }
     if (auto op = buildTextOpForElement(m_session->store(), u"bench-p95", QStringLiteral("%1 ms").arg(m_benchP95Ms, 0, 'f', 2))) {
-        summaryOps.append(*op);
+        summaryOps.push_back(std::move(*op));
     }
     if (auto op = buildTextOpForElement(m_session->store(), u"bench-total", QStringLiteral("%1 ms").arg(m_benchTotalMs, 0, 'f', 2))) {
-        summaryOps.append(*op);
+        summaryOps.push_back(std::move(*op));
     }
-    if (!summaryOps.isEmpty()) {
-        m_host->emitOps(tabId, summaryOps);
+    if (!summaryOps.empty()) {
+        (void)m_host->emitOps(tabId, summaryOps);
     }
 
     emit benchmarkChanged();
@@ -1188,45 +1292,41 @@ void ShowcaseController::handleLifecycleAction(const QString& action) {
     if (m_session == nullptr) {
         return;
     }
-    const auto tabId = static_cast<fyre::bridge::TabId>(m_session->tabId());
+    const TabId tabId = m_session->rawTabId();
 
     if (action == QLatin1StringView("retry") || action == QLatin1StringView("reload")) {
         setSimulatedOffline(false);
-        m_host->clearAllSimulatedStatusOverrides();
-        m_host->navigate(tabId, QStringLiteral("/lifecycle"));
+        m_host->navigate(tabId, "/lifecycle");
         emitTextUpdate(u"lifecycle-status-badge", QStringLiteral("RECOVERED"));
         emitTextUpdate(u"lifecycle-detail-text", QStringLiteral("Local Retry succeeded — restored online /lifecycle cleanly."));
     } else if (action == QLatin1StringView("back")) {
         setSimulatedOffline(false);
-        m_host->clearAllSimulatedStatusOverrides();
-        if (m_host->canGoBack(tabId)) {
-            m_host->goBack(tabId);
-            const QString afterBack = m_host->currentPath(tabId);
+        if (m_session->canGoBack()) {
+            m_session->goBack();
+            const QString afterBack = m_session->currentUrl();
             if (afterBack == QLatin1StringView("/lifecycle/error-503")
                 || afterBack == QLatin1StringView("/lifecycle/uncached")) {
-                m_host->navigate(tabId, QStringLiteral("/lifecycle"));
+                m_host->navigate(tabId, "/lifecycle");
             }
         } else {
-            m_host->navigate(tabId, QStringLiteral("/lifecycle"));
+            m_host->navigate(tabId, "/lifecycle");
         }
     } else if (action == QLatin1StringView("dismiss")) {
         setSimulatedOffline(false);
-        m_host->clearAllSimulatedStatusOverrides();
-        const QString curPath = m_host->currentPath(tabId);
-        const bool isBrokenOrFallback =
+        const QString curPath = m_session->currentUrl();
+        const bool isBrokenRoute =
             curPath == QLatin1StringView("/lifecycle/error-503")
-            || curPath == QLatin1StringView("/lifecycle/uncached")
-            || m_host->lastLifecycleTemplate(tabId).has_value();
-        if (isBrokenOrFallback) {
-            if (m_host->canGoBack(tabId)) {
-                m_host->goBack(tabId);
-                const QString afterBack = m_host->currentPath(tabId);
+            || curPath == QLatin1StringView("/lifecycle/uncached");
+        if (isBrokenRoute) {
+            if (m_session->canGoBack()) {
+                m_session->goBack();
+                const QString afterBack = m_session->currentUrl();
                 if (afterBack == QLatin1StringView("/lifecycle/error-503")
                     || afterBack == QLatin1StringView("/lifecycle/uncached")) {
-                    m_host->navigate(tabId, QStringLiteral("/lifecycle"));
+                    m_host->navigate(tabId, "/lifecycle");
                 }
             } else {
-                m_host->navigate(tabId, QStringLiteral("/lifecycle"));
+                m_host->navigate(tabId, "/lifecycle");
             }
         } else {
             m_host->reload(tabId);
@@ -1243,31 +1343,32 @@ void ShowcaseController::handleInputEvent(const InputEvent& event) {
         return;
     }
     const QString htmlId = node->attributes.value(QStringLiteral("id"));
-    const auto tabId = static_cast<fyre::bridge::TabId>(m_session->tabId());
+    const TabId tabId = m_session->rawTabId();
 
-    if (event.kind == InputEvent::Kind::CustomEvent) {
-        if (htmlId == QLatin1StringView("nav-modal") && event.eventName == QLatin1StringView("close")) {
+    if (event.tag == InputEventTag::CustomEvent) {
+        if (htmlId == QLatin1StringView("nav-modal") && event.name == "close") {
             m_navModalOpen = false;
             emitAttributeUpdate(u"nav-modal", QStringLiteral("open"), QStringLiteral("false"));
         }
         return;
     }
 
-    if (event.kind == InputEvent::Kind::EditControl && event.controlState.has_value()) {
+    if (event.tag == InputEventTag::EditControl) {
+        const auto& cs = event.controlState;
         if (htmlId == QLatin1StringView("form-name")) {
-            m_formName = event.controlState->textValue().value_or(QString{});
+            m_formName = toQString(cs.textValue);
             syncFormSummary();
         } else if (htmlId == QLatin1StringView("form-pass")) {
-            m_formPassphrase = event.controlState->textValue().value_or(QString{});
+            m_formPassphrase = toQString(cs.textValue);
             syncFormSummary();
         } else if (htmlId == QLatin1StringView("form-notes")) {
-            m_formNotes = event.controlState->textValue().value_or(QString{});
+            m_formNotes = toQString(cs.textValue);
             syncFormSummary();
         } else if (htmlId == QLatin1StringView("form-layer-shell")) {
-            m_formLayerShell = event.controlState->boolValue().value_or(false);
+            m_formLayerShell = cs.checkedValue;
             syncFormSummary();
         } else if (htmlId == QLatin1StringView("form-reconnect")) {
-            m_formAutoReconnect = event.controlState->boolValue().value_or(false);
+            m_formAutoReconnect = cs.checkedValue;
             syncFormSummary();
         } else if (htmlId == QLatin1StringView("form-radio-tokyo")) {
             m_formPreset = QStringLiteral("Tokyo Night");
@@ -1279,31 +1380,36 @@ void ShowcaseController::handleInputEvent(const InputEvent& event) {
             m_formPreset = QStringLiteral("Nord");
             syncFormSummary();
         } else if (htmlId == QLatin1StringView("form-opacity")) {
-            m_formOpacity = static_cast<int>(std::lround(event.controlState->numberValue().value_or(92.0)));
+            m_formOpacity = static_cast<int>(std::lround(cs.numericValue));
             syncFormSummary();
         } else if (htmlId == QLatin1StringView("form-threads")) {
-            m_formThreads = static_cast<int>(std::lround(event.controlState->numberValue().value_or(4.0)));
+            m_formThreads = static_cast<int>(std::lround(cs.numericValue));
             syncFormSummary();
         } else if (htmlId == QLatin1StringView("gfx-picker")) {
-            m_gfxRenderer = event.controlState->textValue().value_or(m_gfxRenderer);
+            if (cs.tag == ControlStateSchema::Selection && !cs.listValues.empty()) {
+                m_gfxRenderer = toQString(cs.listValues.front());
+            } else if (!cs.textValue.empty()) {
+                m_gfxRenderer = toQString(cs.textValue);
+            }
             syncGraphicsControls();
         } else if (htmlId == QLatin1StringView("gfx-date")) {
-            m_gfxDate = event.controlState->textValue().value_or(m_gfxDate);
+            if (!cs.textValue.empty()) {
+                m_gfxDate = toQString(cs.textValue);
+            }
             syncGraphicsControls();
         } else if (htmlId == QLatin1StringView("gfx-color")) {
-            m_gfxColor = event.controlState->textValue().value_or(m_gfxColor);
+            if (!cs.textValue.empty()) {
+                m_gfxColor = toQString(cs.textValue);
+            }
             syncGraphicsControls();
         } else if (htmlId == QLatin1StringView("gfx-stepper")) {
-            m_gfxWorkers = std::clamp(
-                static_cast<int>(std::lround(event.controlState->numberValue().value_or(4.0))),
-                1,
-                16);
+            m_gfxWorkers = std::clamp(static_cast<int>(std::lround(cs.numericValue)), 1, 16);
             syncGraphicsControls();
         }
         return;
     }
 
-    if (event.kind != InputEvent::Kind::Activate) {
+    if (event.tag != InputEventTag::Activate) {
         return;
     }
 
@@ -1357,10 +1463,9 @@ void ShowcaseController::handleInputEvent(const InputEvent& event) {
     }
     // --- 4. /typography ---
     else if (htmlId == QLatin1StringView("font-register-editorial")) {
-        FontFaceDescriptor desc;
-        desc.family = QStringLiteral("FyreEditorialSerif");
-        desc.src = QStringLiteral("system://Georgia");
-        m_engine->fontRegistry().registerFromDescriptor(desc);
+        m_engine->fontRegistry().registerFromAttributes(
+            QStringLiteral("FyreEditorialSerif"),
+            QStringLiteral("system://Georgia"));
         emitAttributeUpdate(u"font-sample-text", QStringLiteral("style"),
             QStringLiteral("fontFamily('FyreEditorialSerif'); fontSize(16); fontItalic(true);"));
         emitTextUpdate(u"font-registry-badge",
@@ -1392,43 +1497,37 @@ void ShowcaseController::handleInputEvent(const InputEvent& event) {
         m_controlsLastBtn = QStringLiteral("Icon Button");
         syncControlsButtons();
     } else if (htmlId == QLatin1StringView("controls-open-alert")) {
-        m_host->requestDialog(
+        requestDialog(
             tabId,
             DialogKind::Alert,
             QStringLiteral("Omarchy Runtime Ready"),
             QStringLiteral("Fyre Qt Quick 6.12 bridge is connected over text/qt+vml with zero warnings."),
-            {},
-            QStringLiteral("Got it"),
             {},
             [this](const DialogResponse& r) {
                 m_controlsDialogResult = r.accepted ? QStringLiteral("Alert acknowledged.") : QStringLiteral("Alert dismissed.");
                 emitTextUpdate(u"controls-dialog-result", m_controlsDialogResult);
             });
     } else if (htmlId == QLatin1StringView("controls-open-confirm")) {
-        m_host->requestDialog(
+        requestDialog(
             tabId,
             DialogKind::Confirm,
             QStringLiteral("Reload Workspace Stylesheet?"),
             QStringLiteral("This will re-evaluate all @media rules and interned VSS modifiers across open tabs."),
             {},
-            QStringLiteral("Reload"),
-            QStringLiteral("Cancel"),
             [this](const DialogResponse& r) {
                 m_controlsDialogResult = r.accepted ? QStringLiteral("Confirmed: Reload approved.") : QStringLiteral("Cancelled by user.");
                 emitTextUpdate(u"controls-dialog-result", m_controlsDialogResult);
             });
     } else if (htmlId == QLatin1StringView("controls-open-prompt")) {
-        m_host->requestDialog(
+        requestDialog(
             tabId,
             DialogKind::Prompt,
             QStringLiteral("Rename Hyprland Workspace"),
             QStringLiteral("Enter a custom label for the active Fyre Qt workspace:"),
             QStringLiteral("fyre-dev"),
-            QStringLiteral("Save"),
-            QStringLiteral("Cancel"),
             [this](const DialogResponse& r) {
                 m_controlsDialogResult = r.accepted
-                    ? QStringLiteral("Prompt saved: \"%1\"").arg(r.inputText.value_or(QString{}))
+                    ? QStringLiteral("Prompt saved: \"%1\"").arg(toQString(r.text.value_or(std::string{})))
                     : QStringLiteral("Prompt cancelled.");
                 emitTextUpdate(u"controls-dialog-result", m_controlsDialogResult);
             });
@@ -1495,19 +1594,19 @@ void ShowcaseController::handleInputEvent(const InputEvent& event) {
     }
     // --- 12. /navigation ---
     else if (htmlId == QLatin1StringView("nav-push-detail-1")) {
-        m_host->navigate(tabId, QStringLiteral("/navigation/detail/1"));
+        m_host->navigate(tabId, "/navigation/detail/1");
     } else if (htmlId == QLatin1StringView("nav-push-detail-2")) {
-        m_host->navigate(tabId, QStringLiteral("/navigation/detail/2"));
+        m_host->navigate(tabId, "/navigation/detail/2");
     } else if (htmlId == QLatin1StringView("nav-go-back")) {
-        m_host->goBack(tabId);
+        m_session->goBack();
     } else if (htmlId == QLatin1StringView("nav-pop-root")) {
-        const QStringList hist = m_host->historyEntries(tabId);
+        const QStringList hist = m_session->historyEntries();
         if (!hist.isEmpty() && hist.first() == QLatin1StringView("/navigation")) {
-            m_host->popToRoot(tabId);
+            m_session->popToRoot();
         } else {
-            while (m_host->canGoBack(tabId)
-                   && m_host->currentPath(tabId) != QLatin1StringView("/navigation")) {
-                m_host->goBack(tabId);
+            while (m_session->canGoBack()
+                   && m_session->currentUrl() != QLatin1StringView("/navigation")) {
+                m_session->goBack();
             }
         }
     } else if (htmlId == QLatin1StringView("nav-open-modal")) {
@@ -1517,20 +1616,16 @@ void ShowcaseController::handleInputEvent(const InputEvent& event) {
         m_navModalOpen = false;
         emitAttributeUpdate(u"nav-modal", QStringLiteral("open"), QStringLiteral("false"));
     } else if (htmlId == QLatin1StringView("nav-open-confirm")) {
-        m_host->requestDialog(
+        requestDialog(
             tabId,
             DialogKind::Confirm,
             QStringLiteral("Leave Navigation Stack?"),
-            QStringLiteral("Confirm dialogs layer cleanly above the active navigation stack."),
-            {},
-            QStringLiteral("Stay Here"),
-            QStringLiteral("Cancel"));
+            QStringLiteral("Confirm dialogs layer cleanly above the active navigation stack."));
     }
     // --- 13. /lifecycle ---
     else if (htmlId == QLatin1StringView("lc-go-online")) {
         setSimulatedOffline(false);
-        m_host->clearAllSimulatedStatusOverrides();
-        m_host->navigate(tabId, QStringLiteral("/lifecycle"));
+        m_host->navigate(tabId, "/lifecycle");
         emitTextUpdate(u"lifecycle-status-badge", QStringLiteral("ONLINE"));
         emitTextUpdate(u"lifecycle-detail-text", QStringLiteral("Connection online — live documents streaming normally."));
     } else if (htmlId == QLatin1StringView("lc-offline-hit")) {
@@ -1541,11 +1636,10 @@ void ShowcaseController::handleInputEvent(const InputEvent& event) {
         emitTextUpdate(u"lifecycle-detail-text", QStringLiteral("Served /lifecycle directly from PWA offline cache with zero interruption!"));
     } else if (htmlId == QLatin1StringView("lc-offline-miss")) {
         setSimulatedOffline(true);
-        m_host->navigate(tabId, QStringLiteral("/lifecycle/uncached"));
+        m_host->navigate(tabId, "/lifecycle/uncached");
     } else if (htmlId == QLatin1StringView("lc-http-503")) {
         setSimulatedOffline(false);
-        m_host->setSimulatedStatusOverride(QStringLiteral("/lifecycle/error-503"), 503);
-        m_host->navigate(tabId, QStringLiteral("/lifecycle/error-503"));
+        m_host->navigate(tabId, "/lifecycle/error-503");
     }
     // --- 14. /resiliency ---
     else if (htmlId == QLatin1StringView("res-inject-unknown")) {
@@ -1554,15 +1648,17 @@ void ShowcaseController::handleInputEvent(const InputEvent& event) {
             SubtreeNode bad;
             bad.id = m_nextDynamicNodeId++;
             bad.kind = NodeKind::Element;
-            bad.tag = QStringLiteral("QuantumFluxWidget");
+            bad.tagName = "QuantumFluxWidget";
             SubtreeNode child;
             child.id = m_nextDynamicNodeId++;
             child.kind = NodeKind::Element;
-            child.tag = QStringLiteral("Text");
-            child.attributes.insert(QStringLiteral("text"), QStringLiteral("Child inside unknown tag still renders safely!"));
-            bad.children.append(child);
+            child.tagName = "Text";
+            child.setAttribute("text", "Child inside unknown tag still renders safely!");
+            bad.children.push_back(std::move(child));
             m_injectedFaultIds.append(bad.id);
-            m_host->emitOps(tabId, {RenderOp::insertChild(sandbox->id, bad)});
+            std::vector<RenderOp> ops;
+            ops.push_back(RenderOp::insertSubtree(sandbox->id, std::nullopt, std::move(bad)));
+            (void)m_host->emitOps(tabId, ops);
             syncResiliencyFeed();
         }
     } else if (htmlId == QLatin1StringView("res-inject-casing")) {
@@ -1571,10 +1667,12 @@ void ShowcaseController::handleInputEvent(const InputEvent& event) {
             SubtreeNode typo;
             typo.id = m_nextDynamicNodeId++;
             typo.kind = NodeKind::Element;
-            typo.tag = QStringLiteral("button");
-            typo.attributes.insert(QStringLiteral("text"), QStringLiteral("Recovered <button> -> <Button>"));
+            typo.tagName = "button";
+            typo.setAttribute("text", "Recovered <button> -> <Button>");
             m_injectedFaultIds.append(typo.id);
-            m_host->emitOps(tabId, {RenderOp::insertChild(sandbox->id, typo)});
+            std::vector<RenderOp> ops;
+            ops.push_back(RenderOp::insertSubtree(sandbox->id, std::nullopt, std::move(typo)));
+            (void)m_host->emitOps(tabId, ops);
             syncResiliencyFeed();
         }
     } else if (htmlId == QLatin1StringView("res-inject-modifier")) {
@@ -1583,30 +1681,30 @@ void ShowcaseController::handleInputEvent(const InputEvent& event) {
             SubtreeNode broken;
             broken.id = m_nextDynamicNodeId++;
             broken.kind = NodeKind::Element;
-            broken.tag = QStringLiteral("Card");
-            broken.attributes.insert(
-                QStringLiteral("style"),
-                QStringLiteral("bogusModifier(42); color(\"not-a-color\"); padding(12);"));
+            broken.tagName = "Card";
+            broken.setAttribute("style", "bogusModifier(42); color(\"not-a-color\"); padding(12);");
             SubtreeNode label;
             label.id = m_nextDynamicNodeId++;
             label.kind = NodeKind::Element;
-            label.tag = QStringLiteral("Text");
-            label.attributes.insert(QStringLiteral("text"), QStringLiteral("Card survived broken modifiers without crashing!"));
-            broken.children.append(label);
+            label.tagName = "Text";
+            label.setAttribute("text", "Card survived broken modifiers without crashing!");
+            broken.children.push_back(std::move(label));
             m_injectedFaultIds.append(broken.id);
-            m_host->emitOps(tabId, {RenderOp::insertChild(sandbox->id, broken)});
+            std::vector<RenderOp> ops;
+            ops.push_back(RenderOp::insertSubtree(sandbox->id, std::nullopt, std::move(broken)));
+            (void)m_host->emitOps(tabId, ops);
             syncResiliencyFeed();
         }
     } else if (htmlId == QLatin1StringView("res-clear-faults")) {
-        QVector<RenderOp> ops;
+        std::vector<RenderOp> ops;
         for (NodeId fid : m_injectedFaultIds) {
             if (m_session->store().node(fid) != nullptr) {
-                ops.append(RenderOp::removeNode(fid));
+                ops.push_back(RenderOp::removeNode(fid));
             }
         }
         m_injectedFaultIds.clear();
-        if (!ops.isEmpty()) {
-            m_host->emitOps(tabId, ops);
+        if (!ops.empty()) {
+            (void)m_host->emitOps(tabId, ops);
         }
         syncResiliencyFeed();
     }

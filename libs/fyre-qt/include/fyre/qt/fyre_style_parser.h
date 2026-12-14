@@ -1,6 +1,6 @@
 #pragma once
 
-#include "fyre/bridge/types.h"
+#include "fyre/qt/fyre_qt_types.h"
 
 #include <QMap>
 #include <QString>
@@ -108,8 +108,9 @@ struct FyreQtStyle {
 
     // Event-dispatching modifiers (onTapGesture, onLongPressGesture, onAppear, onDisappear, onSubmit, onHover, refreshable, task)
     QVariantMap eventHandlers;
-    // $binding modifiers (sheet, alert, popover, fullScreenCover)
-    QVariantMap bindings;
+    // Unidirectional presentation modifiers (sheet, alert, popover, fullScreenCover)
+    // Driven strictly by one-way attr(...) or boolean values; dismiss dispatches CustomEvent upward.
+    QVariantMap presentations;
     // Custom modifier extension bag
     QVariantMap customProperties;
 
@@ -144,7 +145,7 @@ public:
     // Real signature-level `@supports (...)` probe
     [[nodiscard]] static bool probeModifierSignature(QStringView statement);
 
-    // Standalone `attr(name, fallback)` expansion helper
+    // One-way `attr(name [type(<type>)][, fallback])` expansion helper
     [[nodiscard]] static QString expandAttrCalls(
         QStringView input,
         const QMap<QString, QString>& attributes);
@@ -154,14 +155,14 @@ public:
     [[nodiscard]] static FyreQtStyle resolveStyle(
         const QStringList& statements,
         std::optional<fyre::bridge::NodeId> nodeId = std::nullopt,
-        QVector<fyre::bridge::Diagnostic>* diagnostics = nullptr,
+        QVector<Diagnostic>* diagnostics = nullptr,
         ElementModifierCategory elementCategory = ElementModifierCategory::Generic,
         const QMap<QString, QString>* elementAttributes = nullptr);
 
     [[nodiscard]] static FyreQtStyle resolveStyleString(
         QStringView input,
         std::optional<fyre::bridge::NodeId> nodeId = std::nullopt,
-        QVector<fyre::bridge::Diagnostic>* diagnostics = nullptr,
+        QVector<Diagnostic>* diagnostics = nullptr,
         ElementModifierCategory elementCategory = ElementModifierCategory::Generic,
         const QMap<QString, QString>* elementAttributes = nullptr);
 

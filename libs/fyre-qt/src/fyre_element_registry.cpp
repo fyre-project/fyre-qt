@@ -9,7 +9,6 @@
 namespace fyre::qt {
 
 using fyre::bridge::ControlStateSchema;
-using fyre::bridge::DiagnosticSeverity;
 using fyre::bridge::DialectCapabilities;
 using fyre::bridge::DialectManifest;
 using fyre::bridge::ElementDefinitionSpec;
@@ -18,24 +17,33 @@ using fyre::bridge::TabId;
 
 namespace {
 
+std::vector<std::string> toStdVector(const QStringList& list) {
+    std::vector<std::string> out;
+    out.reserve(static_cast<size_t>(list.size()));
+    for (const QString& item : list) {
+        out.push_back(toStdString(item));
+    }
+    return out;
+}
+
 ElementDefinitionSpec makeSpec(
     const QString& tagName,
     const QString& ariaRole,
-    QStringList observedAttrs = {},
+    const QStringList& observedAttrs = {},
     bool formAssoc = false,
     ControlStateSchema schema = ControlStateSchema::None,
-    QStringList templateSlots = {},
+    const QStringList& templateSlots = {},
     bool contextMods = false,
-    QStringList events = {}) {
+    const QStringList& events = {}) {
     ElementDefinitionSpec s;
-    s.tagName = tagName;
-    s.observedAttributes = std::move(observedAttrs);
+    s.tagName = toStdString(tagName);
+    s.observedAttributes = toStdVector(observedAttrs);
     s.formAssociated = formAssoc;
     s.controlStateSchema = schema;
-    s.defaultAriaRole = ariaRole;
-    s.templateSlots = std::move(templateSlots);
+    s.defaultAriaRole = toStdString(ariaRole);
+    s.templateSlots = toStdVector(templateSlots);
     s.contextSpecificModifiers = contextMods;
-    s.dispatchedEvents = std::move(events);
+    s.dispatchedEvents = toStdVector(events);
     return s;
 }
 
@@ -66,6 +74,25 @@ FyreElementRegistry& FyreElementRegistry::shared() {
     return instance;
 }
 
+bool FyreElementRegistry::isAllowedQmlComponentUrl(const QUrl& qmlUrl) {
+    if (!qmlUrl.isValid() || qmlUrl.isEmpty()) {
+        return false;
+    }
+    if (qmlUrl.scheme().compare(QLatin1StringView("qrc"), Qt::CaseInsensitive) != 0) {
+        return false;
+    }
+    if (!qmlUrl.host().isEmpty() || !qmlUrl.userInfo().isEmpty() || qmlUrl.port() != -1) {
+        return false;
+    }
+    const QString path = qmlUrl.path();
+    if (!path.startsWith(QLatin1Char('/')) || path.contains(QLatin1StringView(".."))
+        || path.contains(QLatin1Char('\\')) || path.contains(QLatin1Char('\0'))
+        || !path.endsWith(QLatin1StringView(".qml"), Qt::CaseInsensitive)) {
+        return false;
+    }
+    return true;
+}
+
 void FyreElementRegistry::registerBuiltIn(
     const QString& tagName,
     const QString& builtInKind,
@@ -74,7 +101,7 @@ void FyreElementRegistry::registerBuiltIn(
     ElementModifierCategory modifierCategory,
     ElementDefinitionSpec spec,
     bool isEnvelopeTag) {
-    spec.tagName = tagName;
+    spec.tagName = toStdString(tagName);
     ElementDescriptor desc;
     desc.tagName = tagName;
     desc.builtInKind = builtInKind;
@@ -99,8 +126,9 @@ void FyreElementRegistry::registerBuiltIns() {
         makeSpec(QStringLiteral("ColumnLayout"), QStringLiteral("group"), {QStringLiteral("spacing"), QStringLiteral("alignment")}));
     registerBuiltIn(QStringLiteral("VStack"), QStringLiteral("column"), true, false, ElementModifierCategory::Generic,
         makeSpec(QStringLiteral("VStack"), QStringLiteral("group"), {QStringLiteral("spacing"), QStringLiteral("alignment")}));
-    registerBuiltIn(QStringLiteral("LazyVStack"), QStringLiteral("column"), true, false, ElementModifierCategory::Generic,
-        makeSpec(QStringLiteral("LazyVStack"), QStringLiteral("group"), {QStringLiteral("spacing"), QStringLiteral("alignment")}));
+    // Virtualized ListView container for large lazy stacks
+    registerBuiltIn(QStringLiteral("LazyVStack"), QStringLiteral("lazyColumn"), true, false, ElementModifierCategory::Generic,
+        makeSpec(QStringLiteral("LazyVStack"), QStringLiteral("group"), {QStringLiteral("spacing"), QStringLiteral("alignment"), QStringLiteral("height")}));
     registerBuiltIn(QStringLiteral("RowLayout"), QStringLiteral("row"), true, false, ElementModifierCategory::Generic,
         makeSpec(QStringLiteral("RowLayout"), QStringLiteral("group"), {QStringLiteral("spacing"), QStringLiteral("alignment")}));
     registerBuiltIn(QStringLiteral("HStack"), QStringLiteral("row"), true, false, ElementModifierCategory::Generic,
@@ -148,9 +176,9 @@ void FyreElementRegistry::registerBuiltIns() {
     registerBuiltIn(QStringLiteral("Section"), QStringLiteral("section"), true, false, ElementModifierCategory::Generic,
         makeSpec(QStringLiteral("Section"), QStringLiteral("region"), {QStringLiteral("header"), QStringLiteral("footer")}, false, ControlStateSchema::None, {QStringLiteral("header"), QStringLiteral("footer")}));
     registerBuiltIn(QStringLiteral("List"), QStringLiteral("list"), true, false, ElementModifierCategory::Generic,
-        makeSpec(QStringLiteral("List"), QStringLiteral("list")));
+        makeSpec(QStringLiteral("List"), QStringLiteral("list"), {QStringLiteral("height")}));
     registerBuiltIn(QStringLiteral("Table"), QStringLiteral("table"), true, false, ElementModifierCategory::Generic,
-        makeSpec(QStringLiteral("Table"), QStringLiteral("table"), {QStringLiteral("columns"), QStringLiteral("headers")}));
+        makeSpec(QStringLiteral("Table"), QStringLiteral("table"), {QStringLiteral("columns"), QStringLiteral("headers"), QStringLiteral("height")}));
     registerBuiltIn(QStringLiteral("LabeledContent"), QStringLiteral("labeledContent"), true, false, ElementModifierCategory::Generic,
         makeSpec(QStringLiteral("LabeledContent"), QStringLiteral("group"), {QStringLiteral("label"), QStringLiteral("value")}, false, ControlStateSchema::None, {QStringLiteral("label")}));
     registerBuiltIn(QStringLiteral("HSplitView"), QStringLiteral("hSplitView"), true, false, ElementModifierCategory::Generic,
@@ -160,7 +188,7 @@ void FyreElementRegistry::registerBuiltIns() {
     registerBuiltIn(QStringLiteral("ContentUnavailableView"), QStringLiteral("contentUnavailable"), true, false, ElementModifierCategory::Generic,
         makeSpec(QStringLiteral("ContentUnavailableView"), QStringLiteral("status"), {QStringLiteral("title"), QStringLiteral("description"), QStringLiteral("icon"), QStringLiteral("systemImage")}, false, ControlStateSchema::None, {QStringLiteral("label"), QStringLiteral("description"), QStringLiteral("actions")}));
 
-    // Shapes (VSS §11 context-specific modifiers!)
+    // Shapes (VSS §11 context-specific modifiers)
     registerBuiltIn(QStringLiteral("Rectangle"), QStringLiteral("shape"), true, false, ElementModifierCategory::Shape,
         makeSpec(QStringLiteral("Rectangle"), QStringLiteral("img"), {QStringLiteral("width"), QStringLiteral("height")}, false, ControlStateSchema::None, {}, true));
     registerBuiltIn(QStringLiteral("RoundedRectangle"), QStringLiteral("shape"), false, false, ElementModifierCategory::Shape,
@@ -172,7 +200,7 @@ void FyreElementRegistry::registerBuiltIns() {
     registerBuiltIn(QStringLiteral("Ellipse"), QStringLiteral("shape"), false, false, ElementModifierCategory::Shape,
         makeSpec(QStringLiteral("Ellipse"), QStringLiteral("img"), {QStringLiteral("width"), QStringLiteral("height")}, false, ControlStateSchema::None, {}, true));
 
-    // Text & typography (VSS §11 context-specific modifiers!)
+    // Text & typography
     registerBuiltIn(QStringLiteral("Text"), QStringLiteral("text"), false, true, ElementModifierCategory::Text,
         makeSpec(QStringLiteral("Text"), QStringLiteral("text"), {QStringLiteral("text"), QStringLiteral("format"), QStringLiteral("currency"), QStringLiteral("context")}, false, ControlStateSchema::None, {}, true));
     registerBuiltIn(QStringLiteral("Label"), QStringLiteral("text"), false, true, ElementModifierCategory::Text,
@@ -238,7 +266,7 @@ void FyreElementRegistry::registerBuiltIns() {
     registerBuiltIn(QStringLiteral("BusyIndicator"), QStringLiteral("busyIndicator"), false, false, ElementModifierCategory::Generic,
         makeSpec(QStringLiteral("BusyIndicator"), QStringLiteral("progressbar"), {QStringLiteral("running"), QStringLiteral("size")}));
 
-    // Media, fonts & animations (Image & AsyncImage have contextSpecificModifiers = true)
+    // Media, fonts & animations
     registerBuiltIn(QStringLiteral("Image"), QStringLiteral("image"), false, false, ElementModifierCategory::Image,
         makeSpec(QStringLiteral("Image"), QStringLiteral("img"), {QStringLiteral("source"), QStringLiteral("src"), QStringLiteral("width"), QStringLiteral("height"), QStringLiteral("alt")}, false, ControlStateSchema::None, {}, true));
     registerBuiltIn(QStringLiteral("AsyncImage"), QStringLiteral("asyncImage"), false, false, ElementModifierCategory::Image,
@@ -258,7 +286,7 @@ void FyreElementRegistry::registerBuiltIns() {
     registerBuiltIn(QStringLiteral("AnimatedVisibility"), QStringLiteral("animatedVisibility"), true, false, ElementModifierCategory::Generic,
         makeSpec(QStringLiteral("AnimatedVisibility"), QStringLiteral("region"), {QStringLiteral("shown"), QStringLiteral("expanded")}));
 
-    // Navigation & overlays (PascalCase Link & fixed Dialog!)
+    // Navigation & overlays
     registerBuiltIn(QStringLiteral("Link"), QStringLiteral("link"), false, false, ElementModifierCategory::Generic,
         makeSpec(QStringLiteral("Link"), QStringLiteral("link"), {QStringLiteral("href"), QStringLiteral("destination"), QStringLiteral("text")}, false, ControlStateSchema::None, {}, false, {QStringLiteral("click")}));
     registerBuiltIn(QStringLiteral("NavigationLink"), QStringLiteral("link"), false, false, ElementModifierCategory::Generic,
@@ -281,12 +309,28 @@ bool FyreElementRegistry::registerView(
     ElementDefinitionSpec spec,
     bool isBlockElement) {
     const QString trimmed = tagName.trimmed();
-    if (!isValidTagName(trimmed) || !qmlUrl.isValid() || qmlUrl.isEmpty()) {
+    if (!isValidTagName(trimmed)) {
         FyreDiagnostics::shared().emitDiagnostic(
             DiagnosticSeverity::Warning,
             DiagnosticCodes::kInvalidTagRegistration,
-            QStringLiteral("Rejected invalid custom element registration '%1' (url='%2').")
-                .arg(tagName, qmlUrl.toString()));
+            QStringLiteral("Rejected invalid custom element tag name '%1'.").arg(tagName));
+        return false;
+    }
+
+    if (fyre::bridge::isReservedEnvelopeTag(toStdString(trimmed))) {
+        FyreDiagnostics::shared().emitDiagnostic(
+            DiagnosticSeverity::Warning,
+            DiagnosticCodes::kReservedEnvelopeTag,
+            QStringLiteral("Rejected reserved VML envelope tag registration '<%1>'.").arg(trimmed));
+        return false;
+    }
+
+    if (!isAllowedQmlComponentUrl(qmlUrl)) {
+        FyreDiagnostics::shared().emitDiagnostic(
+            DiagnosticSeverity::Error,
+            DiagnosticCodes::kViewUnsupportedQmlUrl,
+            QStringLiteral("Blocked untrusted custom QML URL '%1' for '<%2>'; only bundled qrc:/.../*.qml resources are permitted.")
+                .arg(qmlUrl.toString(), trimmed));
         return false;
     }
 
@@ -294,7 +338,7 @@ bool FyreElementRegistry::registerView(
     {
         QMutexLocker locker(&m_mutex);
         duplicate = m_elementsByExactTag.contains(trimmed);
-        spec.tagName = trimmed;
+        spec.tagName = toStdString(trimmed);
         ElementDescriptor desc;
         desc.tagName = trimmed;
         desc.qmlUrl = qmlUrl;
@@ -471,9 +515,9 @@ QStringList FyreElementRegistry::registeredTagNames(bool includeEnvelopeTags) co
 
 DialectManifest FyreElementRegistry::makeDialectManifest(const QStringList& capabilityIds) const {
     DialectManifest manifest;
-    manifest.dialect = QString(fyre::bridge::kDialectName);
-    manifest.contentType = QString(fyre::bridge::kVmlMediaType);
-    manifest.vssMediaType = QString(fyre::bridge::kVssMediaType);
+    manifest.dialect = "qt";
+    manifest.contentType = "text/qt+vml";
+    manifest.vssMediaType = "text/qt+vss";
 
     {
         QMutexLocker locker(&m_mutex);
@@ -484,29 +528,26 @@ DialectManifest FyreElementRegistry::makeDialectManifest(const QStringList& capa
             if (desc.isEnvelopeTag) {
                 continue;
             }
-            manifest.elements.append(desc.spec);
+            manifest.elements.push_back(desc.spec);
         }
-        manifest.nativeFunctions = m_functions.keys();
-        manifest.nativeFunctions.sort(Qt::CaseSensitive);
+        QStringList fns = m_functions.keys();
+        fns.sort(Qt::CaseSensitive);
+        manifest.nativeFunctions = toStdVector(fns);
     }
 
-    manifest.modifiers = FyreQtStyleParser::registeredModifierNames();
-    manifest.capabilityIds = capabilityIds;
-    manifest.capabilityIds.sort(Qt::CaseSensitive);
+    manifest.modifiers = toStdVector(FyreQtStyleParser::registeredModifierNames());
+    QStringList sortedCaps = capabilityIds;
+    sortedCaps.sort(Qt::CaseSensitive);
+    manifest.capabilityIds = toStdVector(sortedCaps);
     return manifest;
 }
 
 DialectCapabilities FyreElementRegistry::makeDialectCapabilities() const {
-    DialectCapabilities caps = DialectCapabilities::qtDefault();
-    for (const QString& tag : registeredTagNames(false)) {
-        caps.registerElement(tag);
-    }
-    for (const QString& mod : FyreQtStyleParser::registeredModifierNames()) {
-        caps.registerModifier(mod);
-    }
-    caps.setSignatureProbe([](QStringView stmt) {
-        return FyreQtStyleParser::probeModifierSignature(stmt);
-    });
+    DialectCapabilities caps;
+    caps.dialect = "qt";
+    caps.supportedElements = toStdVector(registeredTagNames(false));
+    caps.supportedModifiers = toStdVector(FyreQtStyleParser::registeredModifierNames());
+    caps.hasSignatureProbe = true;
     return caps;
 }
 

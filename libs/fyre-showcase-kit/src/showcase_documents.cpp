@@ -1,10 +1,8 @@
 #include "fyre/showcase/showcase_documents.h"
 
-#include "fyre/bridge/types.h"
-
 namespace fyre::showcase {
 
-using fyre::bridge::ClientProfile;
+using fyre::qt::QtClientProfile;
 
 namespace {
 
@@ -321,7 +319,7 @@ R"VSS(/* Fyre Qt — Core Qt Quick Stylesheet (text/qt+vss) */
 
 QString ShowcaseDocuments::vmlForRoute(
     QStringView path,
-    const ClientProfile& profile,
+    const QtClientProfile& profile,
     int navHistoryDepth) {
     // 1. /counter
     if (path == u"/counter") {
@@ -370,10 +368,10 @@ QString ShowcaseDocuments::vmlForRoute(
 
     // 2. /desktop-native
     if (path == u"/desktop-native") {
-        const QString acceptEsc = xmlEscape(profile.acceptHeader());
-        const QString targetName = fyre::bridge::toWireString(profile.target);
-        const QString themeName = fyre::bridge::toWireString(profile.theme);
-        const QString schemeName = fyre::bridge::toWireString(profile.colorScheme);
+        const QString acceptEsc = xmlEscape(profile.toAcceptHeader());
+        const QString targetName = profile.target;
+        const QString themeName = fyre::qt::toWireString(profile.omarchyTheme);
+        const QString schemeName = profile.colorScheme;
         const QString tilingLabel = profile.tiling ? QStringLiteral("Tiling Active") : QStringLiteral("Floating WM");
 
         return wrapDocument(
@@ -438,9 +436,9 @@ QString ShowcaseDocuments::vmlForRoute(
                     tilingLabel,
                     themeName,
                     schemeName,
-                    QString::number(profile.width),
-                    QString::number(profile.height),
-                    QString::number(profile.scale, 'f', 1),
+                    QString::number(profile.viewportWidth),
+                    QString::number(profile.viewportHeight),
+                    QString::number(profile.scaleFactor, 'f', 1),
                     xmlEscape(profile.osVersion)));
     }
 
@@ -459,14 +457,14 @@ QString ShowcaseDocuments::vmlForRoute(
             "]]></style>\n");
 
         return wrapDocument(
-            QStringLiteral("View Style Sheets (VSS 1.0 Core)"),
+            QStringLiteral("View Style Sheets (VSS 1.1 Core)"),
             inlineStyle,
             QStringLiteral(
                 "      <Card class=\"surface-card\">\n"
                 "        <RowLayout spacing=\"12\">\n"
                 "          <Icon name=\"palette\" size=\"34\"/>\n"
                 "          <ColumnLayout spacing=\"2\" fill=\"true\">\n"
-                "            <Text class=\"hero-title\">View Style Sheets (VSS 1.0 Core)</Text>\n"
+                "            <Text class=\"hero-title\">View Style Sheets (VSS 1.1 Core)</Text>\n"
                 "            <Text class=\"hero-subtitle\">External /styles/qt.vss + @import /styles/tokens.vss + inline &lt;style&gt;, @layer, @media, @supports, &amp; nesting, var(), attr(), and reset;.</Text>\n"
                 "          </ColumnLayout>\n"
                 "          <Badge variant=\"info\">text/qt+vss</Badge>\n"
@@ -514,7 +512,7 @@ QString ShowcaseDocuments::vmlForRoute(
                 "      <GridLayout columns=\"2\" spacing=\"12\">\n"
                 "        <Card class=\"surface-card\">\n"
                 "          <Text class=\"section-title\">Markdown Support</Text>\n"
-                "          <Markdown>**Fyre Qt** renders native *Markdown* with `inline code` and crisp **Omarchy** styling.\n\n- Zero webviews — pure Qt Quick Scene Graph\n- Live **VSS 1.0** theme tokens\n- Atomic `RenderCommit` updates</Markdown>\n"
+                "          <Markdown>**Fyre Qt** renders native *Markdown* with `inline code` and crisp **Omarchy** styling.\n\n- Zero webviews — pure Qt Quick Scene Graph\n- Live **VSS 1.1** theme tokens\n- Atomic `RenderCommit` updates</Markdown>\n"
                 "        </Card>\n"
                 "        <Card class=\"surface-card\">\n"
                 "          <Text class=\"section-title\">Built-In Value Formatters</Text>\n"
@@ -587,12 +585,12 @@ QString ShowcaseDocuments::vmlForRoute(
     // 6. /forms
     if (path == u"/forms") {
         return wrapDocument(
-            QStringLiteral("Two-Way Form Controls"),
+            QStringLiteral("Unidirectional Form Controls"),
             {},
             QStringLiteral(
                 "      <Card class=\"surface-card\">\n"
-                "        <Text class=\"hero-title\">Two-Way Form Controls</Text>\n"
-                "        <Text class=\"hero-subtitle\">Edits dispatch InputEvent::EditControl directly to the host while preserving native focus and cursor state.</Text>\n"
+                "        <Text class=\"hero-title\">Unidirectional Form Controls</Text>\n"
+                "        <Text class=\"hero-subtitle\">Edits dispatch InputEvent::EditControl upward to the host without mutating local DOM attributes.</Text>\n"
                 "      </Card>\n"
                 "      <GridLayout columns=\"2\" spacing=\"12\">\n"
                 "        <Card class=\"surface-card\">\n"
@@ -756,7 +754,7 @@ QString ShowcaseDocuments::vmlForRoute(
                 "      <ColumnLayout id=\"col-list\" spacing=\"10\">\n"
                 "        <Card id=\"col-item-1\" class=\"surface-card\"><RowLayout spacing=\"12\"><Icon name=\"layers\"/><ColumnLayout spacing=\"2\" fill=\"true\"><Text class=\"section-title\">ColumnLayout &amp; GridLayout</Text><Text class=\"label-muted\">Responsive Qt Quick Layouts engine with zero overlap</Text></ColumnLayout><Badge variant=\"info\">LAYOUT</Badge></RowLayout></Card>\n"
                 "        <Card id=\"col-item-2\" class=\"surface-card\"><RowLayout spacing=\"12\"><Icon name=\"layers\"/><ColumnLayout spacing=\"2\" fill=\"true\"><Text class=\"section-title\">Flow &amp; ScrollView</Text><Text class=\"label-muted\">Wrapping pill rows and hardware-accelerated kinetic scroll</Text></ColumnLayout><Badge variant=\"info\">LAYOUT</Badge></RowLayout></Card>\n"
-                "        <Card id=\"col-item-3\" class=\"surface-card\"><RowLayout spacing=\"12\"><Icon name=\"sliders\"/><ColumnLayout spacing=\"2\" fill=\"true\"><Text class=\"section-title\">TextField &amp; Slider</Text><Text class=\"label-muted\">Two-way EditControl bindings preserving focus &amp; caret</Text></ColumnLayout><Badge variant=\"accent\">CONTROLS</Badge></RowLayout></Card>\n"
+                "        <Card id=\"col-item-3\" class=\"surface-card\"><RowLayout spacing=\"12\"><Icon name=\"sliders\"/><ColumnLayout spacing=\"2\" fill=\"true\"><Text class=\"section-title\">TextField &amp; Slider</Text><Text class=\"label-muted\">Unidirectional EditControl dispatches preserving focus &amp; caret</Text></ColumnLayout><Badge variant=\"accent\">CONTROLS</Badge></RowLayout></Card>\n"
                 "        <Card id=\"col-item-4\" class=\"surface-card\"><RowLayout spacing=\"12\"><Icon name=\"sliders\"/><ColumnLayout spacing=\"2\" fill=\"true\"><Text class=\"section-title\">Switch, CheckBox &amp; RadioButton</Text><Text class=\"label-muted\">Omarchy-styled Qt Quick Controls 2 boolean inputs</Text></ColumnLayout><Badge variant=\"accent\">CONTROLS</Badge></RowLayout></Card>\n"
                 "        <Card id=\"col-item-5\" class=\"surface-card\"><RowLayout spacing=\"12\"><Icon name=\"image\"/><ColumnLayout spacing=\"2\" fill=\"true\"><Text class=\"section-title\">Procedural Image Provider</Text><Text class=\"label-muted\">Offline image://fyre/* artwork with 404 fallback slot</Text></ColumnLayout><Badge variant=\"success\">MEDIA</Badge></RowLayout></Card>\n"
                 "        <Card id=\"col-item-6\" class=\"surface-card\"><RowLayout spacing=\"12\"><Icon name=\"play\"/><ColumnLayout spacing=\"2\" fill=\"true\"><Text class=\"section-title\">SpringAnimation &amp; PhaseAnimator</Text><Text class=\"label-muted\">120fps render-thread animations with preserved node identity</Text></ColumnLayout><Badge variant=\"success\">MEDIA</Badge></RowLayout></Card>\n"
@@ -948,32 +946,28 @@ QString ShowcaseDocuments::vmlForRoute(
     // 13. /lifecycle
     if (path == u"/lifecycle") {
         const QString lifecycleTemplatesHead = QStringLiteral(
-            "    <template name=\"disconnected\" presentation=\"overlay\">\n"
-            "      <ColumnLayout spacing=\"10\">\n"
-            "        <Text style=\"fontSize(16); fontWeight(Bold);\">Offline — Connection Paused</Text>\n"
-            "        <Text context=\"errorMessage\" role=\"secondary\"/>\n"
+            "    <ColumnLayout template=\"disconnected\" presentation=\"overlay\" spacing=\"10\">\n"
+            "      <Text style=\"fontSize(16); fontWeight(Bold);\">Offline — Connection Paused</Text>\n"
+            "      <Text context=\"errorMessage\" role=\"secondary\"/>\n"
+            "      <Code context=\"failedURL\"/>\n"
+            "    </ColumnLayout>\n"
+            "    <ColumnLayout template=\"error\" presentation=\"replace\" spacing=\"14\">\n"
+            "      <Card class=\"elevated-card\">\n"
+            "        <RowLayout spacing=\"10\">\n"
+            "          <Icon name=\"error\" size=\"34\" variant=\"danger\"/>\n"
+            "          <ColumnLayout spacing=\"2\" fill=\"true\">\n"
+            "            <Text style=\"fontSize(18); fontWeight(Bold);\">Server Returned Error</Text>\n"
+            "            <Text context=\"errorMessage\" role=\"secondary\"/>\n"
+            "          </ColumnLayout>\n"
+            "          <Badge variant=\"danger\" context=\"statusCode\"/>\n"
+            "        </RowLayout>\n"
             "        <Code context=\"failedURL\"/>\n"
-            "      </ColumnLayout>\n"
-            "    </template>\n"
-            "    <template name=\"error\" presentation=\"replace\">\n"
-            "      <ColumnLayout spacing=\"14\">\n"
-            "        <Card class=\"elevated-card\">\n"
-            "          <RowLayout spacing=\"10\">\n"
-            "            <Icon name=\"error\" size=\"34\" variant=\"danger\"/>\n"
-            "            <ColumnLayout spacing=\"2\" fill=\"true\">\n"
-            "              <Text style=\"fontSize(18); fontWeight(Bold);\">Server Returned Error</Text>\n"
-            "              <Text context=\"errorMessage\" role=\"secondary\"/>\n"
-            "            </ColumnLayout>\n"
-            "            <Badge variant=\"danger\" context=\"statusCode\"/>\n"
-            "          </RowLayout>\n"
-            "          <Code context=\"failedURL\"/>\n"
-            "          <Flow spacing=\"10\">\n"
-            "            <Button action=\"retry\">Retry Now</Button>\n"
-            "            <OutlinedButton action=\"back\">Go Back</OutlinedButton>\n"
-            "          </Flow>\n"
-            "        </Card>\n"
-            "      </ColumnLayout>\n"
-            "    </template>\n");
+            "        <Flow spacing=\"10\">\n"
+            "          <Button action=\"retry\">Retry Now</Button>\n"
+            "          <OutlinedButton action=\"back\">Go Back</OutlinedButton>\n"
+            "        </Flow>\n"
+            "      </Card>\n"
+            "    </ColumnLayout>\n");
 
         return wrapDocument(
             QStringLiteral("Lifecycle Templates & PWA Offline Cache"),
@@ -991,7 +985,7 @@ QString ShowcaseDocuments::vmlForRoute(
                 "      </Card>\n"
                 "      <Card class=\"surface-card\">\n"
                 "        <Text class=\"section-title\">Simulate Connectivity &amp; HTTP Faults</Text>\n"
-                "        <Text id=\"lifecycle-detail-text\" class=\"label-muted\">Custom &lt;template name=\"disconnected\"&gt; and &lt;template name=\"error\"&gt; are registered and persisted from &lt;head&gt;.</Text>\n"
+                "        <Text id=\"lifecycle-detail-text\" class=\"label-muted\">Custom &lt;ColumnLayout template=&quot;disconnected&quot;&gt; and &lt;ColumnLayout template=&quot;error&quot;&gt; are registered and persisted per origin from &lt;head&gt;.</Text>\n"
                 "        <Flow spacing=\"10\">\n"
                 "          <Button id=\"lc-go-online\" variant=\"success\">Go Online</Button>\n"
                 "          <TonalButton id=\"lc-offline-hit\" variant=\"info\">Offline (Cache Hit)</TonalButton>\n"

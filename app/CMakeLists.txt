@@ -42,8 +42,6 @@ target_compile_features(FyreQtShowcase PRIVATE cxx_std_20)
 target_link_libraries(FyreQtShowcase
     PRIVATE
         fyre::showcase_kit
-        fyre::qt
-        fyre::bridge
         Qt6::Core
         Qt6::Gui
         Qt6::Widgets

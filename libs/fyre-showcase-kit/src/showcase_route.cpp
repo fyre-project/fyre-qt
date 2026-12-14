@@ -31,7 +31,7 @@ const QVector<ShowcaseRoute>& allShowcaseRoutes() {
         {
             QStringLiteral("/vss"),
             QStringLiteral("View Style Sheets"),
-            QStringLiteral("VSS 1.0 Core: @import, @layer, @media, @supports, &, var(), attr(), reset"),
+            QStringLiteral("VSS 1.1 Core: @import, @layer, @media, @supports, &, var(), attr(), reset"),
             QStringLiteral("CORE"),
             QStringLiteral("palette"),
         },
@@ -52,7 +52,7 @@ const QVector<ShowcaseRoute>& allShowcaseRoutes() {
         {
             QStringLiteral("/forms"),
             QStringLiteral("Forms"),
-            QStringLiteral("Two-way bindings for TextField, Switch, CheckBox, Radio & Slider"),
+            QStringLiteral("Unidirectional EditControl for TextField, Switch, CheckBox, Radio & Slider"),
             QStringLiteral("CONTROLS"),
             QStringLiteral("terminal"),
         },

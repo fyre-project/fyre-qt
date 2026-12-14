@@ -10,6 +10,7 @@
 #include "fyre/qt/fyre_image_provider.h"
 #include "fyre/qt/fyre_navigation.h"
 #include "fyre/qt/fyre_network_monitor.h"
+#include "fyre/qt/fyre_qt_types.h"
 #include "fyre/qt/fyre_store.h"
 #include "fyre/qt/fyre_style_parser.h"
 #include "fyre/qt/fyre_theme.h"

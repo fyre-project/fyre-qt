@@ -1,7 +1,6 @@
 #pragma once
 
-#include "fyre/bridge/types.h"
-#include "fyre/bridge/vss.h"
+#include "fyre/qt/fyre_qt_types.h"
 #include "fyre/qt/fyre_style_parser.h"
 
 #include <QHash>
@@ -40,7 +39,10 @@ public:
 
     static FyreElementRegistry& shared();
 
-    // Dynamic custom view registration (emits FYRE-TAG-003 on invalid/duplicate)
+    // Validates that a QML component URL is a safe bundled qrc: resource (NEVER remote http(s): or file:).
+    [[nodiscard]] static bool isAllowedQmlComponentUrl(const QUrl& qmlUrl);
+
+    // Dynamic custom view registration (strictly qrc: URLs, rejects reserved lowercase envelope tags).
     bool registerView(
         const QString& tagName,
         const QUrl& qmlUrl,
@@ -48,7 +50,7 @@ public:
         bool isBlockElement = false);
     bool unregisterView(const QString& tagName);
 
-    // Dynamic native function registration (wired to crane_mock_host_set_native_function_hook)
+    // Dynamic native function registration (wired to EngineHost::setNativeFunctionHook)
     bool registerFunction(const QString& name, NativeFunctionHandler handler);
     bool unregisterFunction(const QString& name);
     [[nodiscard]] bool hasFunction(QStringView name) const;

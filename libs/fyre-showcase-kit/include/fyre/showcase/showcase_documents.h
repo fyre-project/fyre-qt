@@ -1,6 +1,6 @@
 #pragma once
 
-#include "fyre/bridge/profile.h"
+#include "fyre/qt/fyre_qt_types.h"
 
 #include <QString>
 
@@ -12,7 +12,7 @@ struct ShowcaseDocuments {
 
     [[nodiscard]] static QString vmlForRoute(
         QStringView path,
-        const fyre::bridge::ClientProfile& profile,
+        const fyre::qt::QtClientProfile& profile,
         int navHistoryDepth = 1);
 };
 

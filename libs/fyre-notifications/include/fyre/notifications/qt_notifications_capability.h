@@ -3,7 +3,8 @@
 #include "fyre/qt/fyre_capabilities.h"
 
 #include <QString>
-#include <QStringList>
+
+#include <memory>
 
 namespace fyre::notifications {
 
@@ -11,16 +12,14 @@ struct NotificationSpec {
     QString id;
     QString title;
     QString body;
-    int delayMs = 0;
 };
 
 class NotificationProvider {
 public:
     virtual ~NotificationProvider() = default;
-    [[nodiscard]] virtual bool requestPermission() = 0;
-    [[nodiscard]] virtual bool schedule(const NotificationSpec& spec) = 0;
-    [[nodiscard]] virtual bool cancel(const QString& id) = 0;
-    [[nodiscard]] virtual QStringList pendingIds() const = 0;
+    // Returns canonical status: "granted", "denied", or "undetermined".
+    [[nodiscard]] virtual QString requestPermission() = 0;
+    [[nodiscard]] virtual bool post(const NotificationSpec& spec) = 0;
 };
 
 class QtNotificationsCapability final : public fyre::qt::FyreCapabilityProvider {

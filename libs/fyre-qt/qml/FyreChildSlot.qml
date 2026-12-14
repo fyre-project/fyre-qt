@@ -6,7 +6,7 @@ Loader {
 
     property var session: null
     property var theme: ({})
-    property var nodeId: 0
+    property string nodeId: ""
     property var staticNodeData: null
     property string parentOrientation: "vertical"
     property bool isFrozenSnapshot: false

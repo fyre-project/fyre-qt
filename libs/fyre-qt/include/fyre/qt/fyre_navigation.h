@@ -1,6 +1,6 @@
 #pragma once
 
-#include "fyre/bridge/types.h"
+#include "fyre/qt/fyre_qt_types.h"
 
 #include <QObject>
 #include <QString>
@@ -14,6 +14,8 @@
 #include <unordered_map>
 
 namespace fyre::qt {
+
+[[nodiscard]] QString presentationHintToWireString(fyre::bridge::PresentationHint hint);
 
 struct NavigationStackEntry {
     QString url;
@@ -47,7 +49,7 @@ public:
     [[nodiscard]] int stackDepth() const { return static_cast<int>(m_stack.size()); }
     [[nodiscard]] const QVector<NavigationStackEntry>& entries() const { return m_stack; }
     [[nodiscard]] QVariantList stackEntriesVariant() const;
-    [[nodiscard]] QString lastTransitionHint() const { return fyre::bridge::toWireString(m_lastHint); }
+    [[nodiscard]] QString lastTransitionHint() const { return presentationHintToWireString(m_lastHint); }
     [[nodiscard]] quint64 transitionVersion() const { return m_transitionVersion; }
     [[nodiscard]] QVariantMap activeSheet() const { return m_activeSheet; }
     [[nodiscard]] QVariantMap activeFullScreenCover() const { return m_activeFullScreenCover; }
@@ -61,6 +63,8 @@ public:
         const fyre::bridge::NavigationEvent& event,
         const QVariantMap& previousRootSnapshot = {},
         const QVariantMap& newRootSnapshot = {});
+
+    void applyNavigationFailure(const fyre::bridge::NavigationFailure& failure);
 
     void showErrorBanner(
         const QString& code,

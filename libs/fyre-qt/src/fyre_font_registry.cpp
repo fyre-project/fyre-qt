@@ -1,5 +1,9 @@
 #include "fyre/qt/fyre_font_registry.h"
 
+#include "fyre/qt/fyre_diagnostics.h"
+
+#include <fyre/bridge/url_sanitizer.hpp>
+
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
@@ -13,7 +17,6 @@
 #include <QUrl>
 
 #include <algorithm>
-#include <cmath>
 #include <limits>
 
 namespace fyre::qt {
@@ -32,12 +35,10 @@ int styleDistance(const QString& requested, const QString& candidate) {
         if (candidate == QLatin1StringView("italic")) return 1;
         return 2;
     }
-    // requested == "normal"
     if (candidate == QLatin1StringView("oblique")) return 1;
     return 2;
 }
 
-// CSS Fonts Level 4 §5.2 font-weight matching distance metric
 int cssFontsLevel4WeightRank(int desired, int candidate) {
     if (candidate == desired) {
         return 0;
@@ -57,11 +58,18 @@ int cssFontsLevel4WeightRank(int desired, int candidate) {
         }
         return 1000 + (candidate - desired);
     }
-    // desired > 500
     if (candidate > desired) {
         return (candidate - desired);
     }
     return 1000 + (desired - candidate);
+}
+
+bool hasSafeBundledResourcePath(const QString& src) {
+    if (src.contains(QLatin1StringView("..")) || src.contains(QLatin1Char('\\')) || src.contains(QLatin1Char('\0'))) {
+        return false;
+    }
+    return src.startsWith(QLatin1StringView("qrc:/"), Qt::CaseInsensitive)
+        || src.startsWith(QLatin1StringView(":/"));
 }
 
 } // namespace
@@ -92,13 +100,34 @@ void FyreFontRegistry::setRemoteFetcher(RemoteFetcher fetcher) {
     m_customFetcher = std::move(fetcher);
 }
 
+bool FyreFontRegistry::isUnsupportedWoffPayload(const QByteArray& fontBytes) {
+    if (fontBytes.size() < 4) {
+        return false;
+    }
+    return fontBytes.startsWith("wOFF") || fontBytes.startsWith("wOF2");
+}
+
+bool FyreFontRegistry::isAllowedFontSourceUrl(const QString& url) {
+    const QString trimmed = url.trimmed();
+    if (trimmed.isEmpty()) {
+        return false;
+    }
+    if (hasSafeBundledResourcePath(trimmed)) {
+        return true;
+    }
+    if (trimmed.startsWith(QLatin1StringView("system://"), Qt::CaseInsensitive)) {
+        return !trimmed.contains(QLatin1StringView("..")) && !trimmed.contains(QLatin1Char('\0'));
+    }
+    return fyre::bridge::sanitizeUrl(toStdString(trimmed), fyre::bridge::UrlContext::Font).has_value();
+}
+
 QString FyreFontRegistry::cachedFilePathForUrl(const QString& url) const {
     const QByteArray hash = QCryptographicHash::hash(url.trimmed().toUtf8(), QCryptographicHash::Sha256).toHex();
-    return QDir(diskCacheDirectory()).filePath(QString::fromLatin1(hash.left(24)) + QStringLiteral(".font"));
+    return QDir(diskCacheDirectory()).filePath(QString::fromLatin1(hash.left(32)) + QStringLiteral(".font"));
 }
 
 void FyreFontRegistry::writeFontToDiskCache(const QString& url, const QByteArray& bytes) const {
-    if (url.trimmed().isEmpty() || bytes.isEmpty()) {
+    if (url.trimmed().isEmpty() || bytes.isEmpty() || static_cast<qint64>(bytes.size()) > kMaxFontBytes) {
         return;
     }
     QDir().mkpath(diskCacheDirectory());
@@ -143,19 +172,46 @@ QString FyreFontRegistry::normalizeStyleString(const QString& raw) {
     return QStringLiteral("normal");
 }
 
+QString FyreFontRegistry::styleToString(fyre::bridge::FontStyle style) {
+    switch (style) {
+    case fyre::bridge::FontStyle::Italic:
+        return QStringLiteral("italic");
+    case fyre::bridge::FontStyle::Oblique:
+        return QStringLiteral("oblique");
+    case fyre::bridge::FontStyle::Normal:
+        return QStringLiteral("normal");
+    }
+    return QStringLiteral("normal");
+}
+
 bool FyreFontRegistry::registerFontBytes(
     const QString& familyAlias,
     const QByteArray& fontBytes,
     int weight,
     const QString& style,
-    const QString& sourceUrl) {
+    const QString& sourceUrl,
+    fyre::bridge::NodeId sourceNodeId) {
     const QString alias = familyAlias.trimmed();
     if (alias.isEmpty() || fontBytes.isEmpty() || static_cast<qint64>(fontBytes.size()) > kMaxFontBytes) {
         return false;
     }
 
+    if (isUnsupportedWoffPayload(fontBytes)) {
+        FyreDiagnostics::shared().emitDiagnostic(
+            DiagnosticSeverity::Warning,
+            DiagnosticCodes::kFontUnsupportedFormat,
+            QStringLiteral("Unsupported WOFF/WOFF2 font binary for family '%1'; TTF/OTF/TTC required.").arg(alias),
+            sourceNodeId != fyre::bridge::kInvalidNodeId ? std::optional(sourceNodeId) : std::nullopt);
+        return false;
+    }
+
     const int fontId = QFontDatabase::addApplicationFontFromData(fontBytes);
     if (fontId < 0) {
+        FyreDiagnostics::shared().emitDiagnostic(
+            DiagnosticSeverity::Warning,
+            DiagnosticCodes::kFontLoadFailed,
+            QStringLiteral("Failed to load font binary for family '%1' into QFontDatabase.").arg(alias),
+            sourceNodeId != fyre::bridge::kInvalidNodeId ? std::optional(sourceNodeId) : std::nullopt);
         return false;
     }
 
@@ -229,44 +285,55 @@ void FyreFontRegistry::fetchRemoteFont(
     int weight,
     const QString& style,
     fyre::bridge::NodeId sourceNodeId) {
-    // Check disk cache first
+    const QString nodeIdStr = nodeIdToString(sourceNodeId);
     const QByteArray cached = readFontFromDiskCache(url);
     if (!cached.isEmpty()) {
-        if (registerFontBytes(family, cached, weight, style, url)) {
-            emit fontLoaded(family, static_cast<qulonglong>(sourceNodeId));
+        if (registerFontBytes(family, cached, weight, style, url, sourceNodeId)) {
+            emit fontLoaded(family, nodeIdStr);
             return;
         }
     }
 
     QPointer<FyreFontRegistry> self(this);
-    auto onComplete = [self, family, url, weight, style, sourceNodeId](
+    auto onComplete = [self, family, url, weight, style, sourceNodeId, nodeIdStr](
                           const QByteArray& bytes,
                           const QString& error) {
         if (!self) {
             return;
         }
         if (!error.isEmpty() || bytes.isEmpty()) {
-            emit self->fontLoadFailed(
-                family,
-                error.isEmpty() ? QStringLiteral("Empty font response") : error,
-                static_cast<qulonglong>(sourceNodeId));
+            const QString msg = error.isEmpty() ? QStringLiteral("Empty font response") : error;
+            FyreDiagnostics::shared().emitDiagnostic(
+                DiagnosticSeverity::Warning,
+                DiagnosticCodes::kFontLoadFailed,
+                QStringLiteral("Font '%1' failed: %2").arg(family, msg),
+                sourceNodeId != fyre::bridge::kInvalidNodeId ? std::optional(sourceNodeId) : std::nullopt);
+            emit self->fontLoadFailed(family, msg, nodeIdStr);
             return;
         }
         if (static_cast<qint64>(bytes.size()) > kMaxFontBytes) {
-            emit self->fontLoadFailed(
-                family,
-                QStringLiteral("Remote font exceeds 8 MiB size cap"),
-                static_cast<qulonglong>(sourceNodeId));
+            FyreDiagnostics::shared().emitDiagnostic(
+                DiagnosticSeverity::Warning,
+                DiagnosticCodes::kFontLoadFailed,
+                QStringLiteral("Remote font '%1' exceeds 16 MiB size cap.").arg(family),
+                sourceNodeId != fyre::bridge::kInvalidNodeId ? std::optional(sourceNodeId) : std::nullopt);
+            emit self->fontLoadFailed(family, QStringLiteral("Remote font exceeds 16 MiB size cap"), nodeIdStr);
             return;
         }
-        if (self->registerFontBytes(family, bytes, weight, style, url)) {
+        if (isUnsupportedWoffPayload(bytes)) {
+            FyreDiagnostics::shared().emitDiagnostic(
+                DiagnosticSeverity::Warning,
+                DiagnosticCodes::kFontUnsupportedFormat,
+                QStringLiteral("Unsupported WOFF/WOFF2 font format for '%1'.").arg(family),
+                sourceNodeId != fyre::bridge::kInvalidNodeId ? std::optional(sourceNodeId) : std::nullopt);
+            emit self->fontLoadFailed(family, QStringLiteral("Unsupported WOFF/WOFF2 font format"), nodeIdStr);
+            return;
+        }
+        if (self->registerFontBytes(family, bytes, weight, style, url, sourceNodeId)) {
             self->writeFontToDiskCache(url, bytes);
-            emit self->fontLoaded(family, static_cast<qulonglong>(sourceNodeId));
+            emit self->fontLoaded(family, nodeIdStr);
         } else {
-            emit self->fontLoadFailed(
-                family,
-                QStringLiteral("Failed to load font binary into QFontDatabase"),
-                static_cast<qulonglong>(sourceNodeId));
+            emit self->fontLoadFailed(family, QStringLiteral("Failed to load font binary into QFontDatabase"), nodeIdStr);
         }
     };
 
@@ -280,7 +347,7 @@ void FyreFontRegistry::fetchRemoteFont(
     }
     const QUrl parsedUrl(url);
     if (!parsedUrl.isValid()) {
-        emit fontLoadFailed(family, QStringLiteral("Invalid font URL"), static_cast<qulonglong>(sourceNodeId));
+        emit fontLoadFailed(family, QStringLiteral("Invalid font URL"), nodeIdStr);
         return;
     }
 
@@ -298,7 +365,7 @@ void FyreFontRegistry::fetchRemoteFont(
     connect(reply, &QNetworkReply::finished, this, [reply, oversized, onComplete = std::move(onComplete)]() mutable {
         reply->deleteLater();
         if (*oversized) {
-            onComplete({}, QStringLiteral("Remote font exceeds 8 MiB size cap"));
+            onComplete({}, QStringLiteral("Remote font exceeds 16 MiB size cap"));
             return;
         }
         if (reply->error() != QNetworkReply::NoError) {
@@ -309,40 +376,105 @@ void FyreFontRegistry::fetchRemoteFont(
     });
 }
 
-bool FyreFontRegistry::registerFromDescriptor(
-    const fyre::bridge::FontFaceDescriptor& descriptor,
-    fyre::bridge::NodeId sourceNodeId) {
-    const QString family = descriptor.family.trimmed();
-    const QString src = descriptor.src.trimmed();
+bool FyreFontRegistry::registerFromPayload(const fyre::bridge::FontFacePayload& payload) {
+    const QString family = toQString(payload.family).trimmed();
+    const QString src = payload.srcUrl.has_value() ? toQString(*payload.srcUrl).trimmed() : QString{};
+    const fyre::bridge::NodeId sourceNodeId = payload.nodeId;
+    const QString nodeIdStr = nodeIdToString(sourceNodeId);
     if (family.isEmpty()) {
         return false;
     }
 
-    const int weight = parseWeightString(descriptor.weight);
-    const QString style = normalizeStyleString(descriptor.style);
+    const int weight = std::clamp(static_cast<int>(payload.weight), 100, 1000);
+    const QString style = styleToString(payload.style);
 
-    if (descriptor.inlineData.has_value() && !descriptor.inlineData->isEmpty()) {
-        const QByteArray decoded = QByteArray::fromBase64(descriptor.inlineData->toLatin1());
-        if (registerFontBytes(family, decoded, weight, style, src)) {
-            emit fontLoaded(family, static_cast<qulonglong>(sourceNodeId));
+    // Direct raw binary SFNT bytes from CRANE_EVENT_FONT_FACE (SPEC §10.1)
+    if (payload.fontBytes.has_value()) {
+        const auto& vec = *payload.fontBytes;
+        const QByteArray bytes(reinterpret_cast<const char*>(vec.data()), static_cast<qsizetype>(vec.size()));
+        if (static_cast<qint64>(bytes.size()) > kMaxFontBytes) {
+            FyreDiagnostics::shared().emitDiagnostic(
+                DiagnosticSeverity::Warning,
+                DiagnosticCodes::kFontLoadFailed,
+                QStringLiteral("Inline binary font '%1' exceeds 16 MiB size cap.").arg(family),
+                sourceNodeId != fyre::bridge::kInvalidNodeId ? std::optional(sourceNodeId) : std::nullopt);
+            emit fontLoadFailed(family, QStringLiteral("Font binary exceeds 16 MiB cap"), nodeIdStr);
+            return false;
+        }
+        if (isUnsupportedWoffPayload(bytes)) {
+            FyreDiagnostics::shared().emitDiagnostic(
+                DiagnosticSeverity::Warning,
+                DiagnosticCodes::kFontUnsupportedFormat,
+                QStringLiteral("Unsupported WOFF/WOFF2 font binary for '%1'.").arg(family),
+                sourceNodeId != fyre::bridge::kInvalidNodeId ? std::optional(sourceNodeId) : std::nullopt);
+            emit fontLoadFailed(family, QStringLiteral("Unsupported WOFF/WOFF2 font format"), nodeIdStr);
+            return false;
+        }
+        if (registerFontBytes(family, bytes, weight, style, src, sourceNodeId)) {
+            emit fontLoaded(family, nodeIdStr);
             return true;
         }
-        emit fontLoadFailed(family, QStringLiteral("Invalid inline base64 font data"), static_cast<qulonglong>(sourceNodeId));
+        emit fontLoadFailed(family, QStringLiteral("Invalid binary font data"), nodeIdStr);
+        return false;
+    }
+
+    return registerFromAttributes(family, src, QString::number(weight), style, sourceNodeId);
+}
+
+bool FyreFontRegistry::registerFromAttributes(
+    const QString& familyRaw,
+    const QString& srcRaw,
+    const QString& weightRaw,
+    const QString& styleRaw,
+    fyre::bridge::NodeId sourceNodeId) {
+    const QString family = familyRaw.trimmed();
+    const QString src = srcRaw.trimmed();
+    const QString nodeIdStr = nodeIdToString(sourceNodeId);
+    if (family.isEmpty()) {
+        return false;
+    }
+
+    const int weight = parseWeightString(weightRaw);
+    const QString style = normalizeStyleString(styleRaw);
+
+    if (!src.isEmpty() && !isAllowedFontSourceUrl(src)) {
+        FyreDiagnostics::shared().emitDiagnostic(
+            DiagnosticSeverity::Warning,
+            DiagnosticCodes::kFontLoadFailed,
+            QStringLiteral("Blocked unsafe font URL '%1' for family '%2'.").arg(src, family),
+            sourceNodeId != fyre::bridge::kInvalidNodeId ? std::optional(sourceNodeId) : std::nullopt);
+        emit fontLoadFailed(family, QStringLiteral("Blocked unsafe font URL"), nodeIdStr);
         return false;
     }
 
     if (src.startsWith(QLatin1StringView("data:"), Qt::CaseInsensitive)) {
         const qsizetype base64Marker = src.indexOf(QLatin1StringView(";base64,"), 0, Qt::CaseInsensitive);
         if (base64Marker > 0) {
-            const QByteArray decoded = QByteArray::fromBase64(src.mid(base64Marker + 8).toLatin1());
-            const bool ok = registerFontBytes(family, decoded, weight, style, src);
+            const QByteArray b64 = src.mid(base64Marker + 8).toLatin1();
+            if (static_cast<qint64>(b64.size()) > (kMaxFontBytes / 3) * 4 + 16) {
+                emit fontLoadFailed(family, QStringLiteral("Data URI font exceeds 16 MiB cap"), nodeIdStr);
+                return false;
+            }
+            const QByteArray decoded = QByteArray::fromBase64(b64);
+            if (isUnsupportedWoffPayload(decoded)) {
+                FyreDiagnostics::shared().emitDiagnostic(
+                    DiagnosticSeverity::Warning,
+                    DiagnosticCodes::kFontUnsupportedFormat,
+                    QStringLiteral("Unsupported WOFF/WOFF2 data URI font for '%1'.").arg(family),
+                    sourceNodeId != fyre::bridge::kInvalidNodeId ? std::optional(sourceNodeId) : std::nullopt);
+                emit fontLoadFailed(family, QStringLiteral("Unsupported WOFF/WOFF2 font format"), nodeIdStr);
+                return false;
+            }
+            const bool ok = registerFontBytes(family, decoded, weight, style, src, sourceNodeId);
             if (ok) {
-                emit fontLoaded(family, static_cast<qulonglong>(sourceNodeId));
+                emit fontLoaded(family, nodeIdStr);
             } else {
-                emit fontLoadFailed(family, QStringLiteral("Failed to decode data: font"), static_cast<qulonglong>(sourceNodeId));
+                emit fontLoadFailed(family, QStringLiteral("Failed to decode data: font"), nodeIdStr);
             }
             return ok;
         }
+        emit fontLoadFailed(family, QStringLiteral("Malformed data: font URL"), nodeIdStr);
+        return false;
     }
 
     if (src.startsWith(QLatin1StringView("http://"), Qt::CaseInsensitive)
@@ -351,34 +483,34 @@ bool FyreFontRegistry::registerFromDescriptor(
         return true;
     }
 
-    if (src.startsWith(QLatin1StringView("file://"), Qt::CaseInsensitive)
-        || src.startsWith(u'/')) {
-        emit fontLoadFailed(
-            family,
-            QStringLiteral("Blocked unsafe local filesystem font URL '%1'").arg(src),
-            static_cast<qulonglong>(sourceNodeId));
-        return false;
-    }
-
-    if (src.startsWith(QLatin1StringView("qrc:/"), Qt::CaseInsensitive)
-        || src.startsWith(QLatin1StringView(":/"))) {
+    if (hasSafeBundledResourcePath(src)) {
         const QString resPath = src.startsWith(QLatin1StringView("qrc:/"), Qt::CaseInsensitive)
             ? src.mid(3)
             : src;
         if (registerFontFile(family, resPath, weight, style)) {
-            emit fontLoaded(family, static_cast<qulonglong>(sourceNodeId));
+            emit fontLoaded(family, nodeIdStr);
             return true;
         }
-        emit fontLoadFailed(family, QStringLiteral("Failed to load resource font"), static_cast<qulonglong>(sourceNodeId));
+        emit fontLoadFailed(family, QStringLiteral("Failed to load resource font"), nodeIdStr);
         return false;
     }
 
     if (src.startsWith(QLatin1StringView("system://"), Qt::CaseInsensitive)) {
         const bool ok = registerFamilyAlias(family, src.mid(9), weight, style);
         if (ok) {
-            emit fontLoaded(family, static_cast<qulonglong>(sourceNodeId));
+            emit fontLoaded(family, nodeIdStr);
         }
         return ok;
+    }
+
+    if (!src.isEmpty()) {
+        FyreDiagnostics::shared().emitDiagnostic(
+            DiagnosticSeverity::Warning,
+            DiagnosticCodes::kFontLoadFailed,
+            QStringLiteral("Unsupported or unresolved font source '%1' for family '%2'.").arg(src, family),
+            sourceNodeId != fyre::bridge::kInvalidNodeId ? std::optional(sourceNodeId) : std::nullopt);
+        emit fontLoadFailed(family, QStringLiteral("Unsupported or unresolved font source"), nodeIdStr);
+        return false;
     }
 
     if (isLoaded(family)) {
@@ -388,18 +520,18 @@ bool FyreFontRegistry::registerFromDescriptor(
     if (family.contains(QLatin1StringView("Mono"), Qt::CaseInsensitive)
         || family.contains(QLatin1StringView("Code"), Qt::CaseInsensitive)) {
         const bool ok = registerFamilyAlias(family, QFontDatabase::systemFont(QFontDatabase::FixedFont).family(), weight, style);
-        if (ok) emit fontLoaded(family, static_cast<qulonglong>(sourceNodeId));
+        if (ok) emit fontLoaded(family, nodeIdStr);
         return ok;
     }
     if (family.contains(QLatin1StringView("Serif"), Qt::CaseInsensitive)
         || family.contains(QLatin1StringView("Editorial"), Qt::CaseInsensitive)) {
         const bool ok = registerFamilyAlias(family, QStringLiteral("Georgia"), weight, style);
-        if (ok) emit fontLoaded(family, static_cast<qulonglong>(sourceNodeId));
+        if (ok) emit fontLoaded(family, nodeIdStr);
         return ok;
     }
 
     const bool ok = registerFamilyAlias(family, QFontDatabase::systemFont(QFontDatabase::GeneralFont).family(), weight, style);
-    if (ok) emit fontLoaded(family, static_cast<qulonglong>(sourceNodeId));
+    if (ok) emit fontLoaded(family, nodeIdStr);
     return ok;
 }
 

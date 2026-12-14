@@ -21,7 +21,6 @@ target_compile_features(fyre_showcase_kit PUBLIC cxx_std_20)
 target_link_libraries(fyre_showcase_kit
     PUBLIC
         fyre::qt
-        fyre::bridge
         Qt6::Core
     PRIVATE
         fyre_compile_options

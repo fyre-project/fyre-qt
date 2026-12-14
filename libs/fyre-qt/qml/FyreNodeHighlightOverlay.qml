@@ -8,18 +8,15 @@ Item {
     property var theme: ({})
     property int geomRevision: 0
 
-    readonly property var targetNodeId: (engine && engine.debugDxEnabled && engine.highlightedNodeId)
-                                        ? Number(engine.highlightedNodeId)
-                                        : 0
-    readonly property var nodeInfo: {
-        var _r = geomRevision
-        var _v = session ? session.dataVersion : 0
-        return (targetNodeId > 0 && session) ? session.nodeVariant(targetNodeId) : ({})
-    }
+    readonly property string targetNodeId: (engine && engine.debugDxEnabled && engine.highlightedNodeId)
+                                           ? String(engine.highlightedNodeId)
+                                           : ""
+    readonly property bool hasTarget: targetNodeId !== "" && targetNodeId !== "0"
+    readonly property var targetProxy: (hasTarget && session) ? session.nodeProxy(targetNodeId) : null
+    readonly property var nodeInfo: targetProxy ? targetProxy.data : ({})
     readonly property var nodeGeom: {
         var _r = geomRevision
-        var _v = session ? session.dataVersion : 0
-        return (targetNodeId > 0 && session && session.nodeGeometry)
+        return (hasTarget && session && session.nodeGeometry)
                ? session.nodeGeometry(targetNodeId)
                : ({ found: false })
     }
@@ -31,7 +28,7 @@ Item {
                                           : Qt.point(0, 0)
     readonly property color highlightColor: theme && theme.warning ? theme.warning : "#e0af68"
 
-    visible: targetNodeId > 0
+    visible: hasTarget
     z: 135
 
     Connections {
@@ -41,7 +38,6 @@ Item {
         function onStateChanged() { highlightRoot.geomRevision++ }
     }
 
-    // Real bounding box drawn directly over the highlighted node
     Rectangle {
         id: highlightBox
         visible: highlightRoot.hasBox
@@ -55,7 +51,6 @@ Item {
         border.color: highlightRoot.highlightColor
     }
 
-    // Floating tag anchored near the bounding box (or bottom-left fallback when unmeasured)
     Rectangle {
         id: labelPill
         x: highlightRoot.hasBox

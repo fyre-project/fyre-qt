@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QByteArray>
+#include <QHash>
 #include <QImage>
 #include <QMutex>
 #include <QObject>
@@ -35,6 +36,8 @@ public:
     static constexpr std::size_t kDefaultMaxEntries = 64;
     static constexpr std::size_t kDefaultMaxBytes = 32u * 1024u * 1024u;
     static constexpr qint64 kMaxDownloadBytes = 16 * 1024 * 1024;
+    static constexpr int kMaxImageDimension = 4096;
+    static constexpr qint64 kMaxImagePixels = 4096LL * 4096LL;
     static constexpr int kTransferTimeoutMs = 15000;
 
     struct CacheItem {
@@ -72,6 +75,9 @@ public:
     ~FyreImageLoader() override = default;
 
     static FyreImageLoader& shared();
+
+    [[nodiscard]] static bool isAllowedImageUrl(const QString& url);
+    [[nodiscard]] static QImage decodeImageSafely(const QByteArray& bytes, QString* errorOut = nullptr);
 
     void setRemoteFetcher(RemoteFetcher fetcher);
     void setLimits(std::size_t maxEntries, std::size_t maxBytes);

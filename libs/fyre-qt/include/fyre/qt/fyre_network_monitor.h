@@ -1,8 +1,9 @@
 #pragma once
 
-#include "fyre/bridge/types.h"
+#include "fyre/qt/fyre_qt_types.h"
 
 #include <QObject>
+#include <QString>
 
 #include <functional>
 
@@ -31,7 +32,7 @@ public:
     [[nodiscard]] bool isConnected() const { return m_state.isConnected; }
     [[nodiscard]] bool isExpensive() const { return m_state.isExpensive; }
     [[nodiscard]] bool isConstrained() const { return m_state.isConstrained; }
-    [[nodiscard]] QString interfaceKind() const { return m_state.interfaceKind; }
+    [[nodiscard]] QString interfaceKind() const { return toQString(m_state.interfaceKind); }
 
 signals:
     void reachabilityChanged(const fyre::bridge::ReachabilityState& state);

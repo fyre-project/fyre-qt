@@ -8,6 +8,8 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
+#include <vector>
 
 namespace fyre::qt {
 
@@ -21,8 +23,8 @@ public:
 
 class QtClipboardCapability final : public FyreCapabilityProvider {
 public:
-    using ReadHandler = std::function<QString()>;
-    using WriteHandler = std::function<void(const QString&)>;
+    using ReadHandler = std::function<std::optional<QString>()>;
+    using WriteHandler = std::function<bool(const QString&)>;
 
     QtClipboardCapability() = default;
     QtClipboardCapability(ReadHandler reader, WriteHandler writer);
@@ -35,20 +37,25 @@ private:
     WriteHandler m_writer;
 };
 
+struct PickedFileInfo {
+    QString name;
+    QString uri;
+    QString mimeType;
+    qint64 size = -1;
+};
+
 class QtFilePickerCapability final : public FyreCapabilityProvider {
 public:
-    using PickHandler = std::function<QStringList(const QJsonObject& options)>;
-    using SaveHandler = std::function<QString(const QJsonObject& options)>;
+    using PickHandler = std::function<std::vector<PickedFileInfo>(const QJsonObject& options)>;
 
     QtFilePickerCapability() = default;
-    QtFilePickerCapability(PickHandler pickHandler, SaveHandler saveHandler = {});
+    explicit QtFilePickerCapability(PickHandler pickHandler);
 
     [[nodiscard]] QString capabilityId() const override { return QStringLiteral("fyre.filePicker"); }
     [[nodiscard]] QJsonObject invoke(const QString& method, const QJsonObject& payload) override;
 
 private:
     PickHandler m_pickHandler;
-    SaveHandler m_saveHandler;
 };
 
 class QtShareCapability final : public FyreCapabilityProvider {
@@ -67,9 +74,25 @@ private:
     ShareHandler m_handler;
 };
 
+class QtHapticsCapability final : public FyreCapabilityProvider {
+public:
+    using TriggerHandler = std::function<bool(const QString& style)>;
+
+    QtHapticsCapability() = default;
+    explicit QtHapticsCapability(TriggerHandler handler);
+
+    [[nodiscard]] QString capabilityId() const override { return QStringLiteral("fyre.haptics"); }
+    [[nodiscard]] QJsonObject invoke(const QString& method, const QJsonObject& payload) override;
+
+private:
+    TriggerHandler m_handler;
+};
+
 class FyreCapabilityRegistry {
 public:
-    void registerCapability(std::shared_ptr<FyreCapabilityProvider> provider);
+    [[nodiscard]] static bool isForbiddenCapabilityAlias(const QString& capabilityId);
+
+    bool registerCapability(std::shared_ptr<FyreCapabilityProvider> provider);
     bool unregisterCapability(const QString& capabilityId);
     [[nodiscard]] bool hasCapability(const QString& capabilityId) const;
     [[nodiscard]] QStringList capabilityIds() const;

@@ -136,7 +136,7 @@ Item {
                 sourceComponent: FyreNodeView {
                     session: lifecycleRoot.session
                     theme: lifecycleRoot.theme
-                    nodeId: 0
+                    nodeId: ""
                     staticNodeData: lifecycleRoot.templateRoot ? lifecycleRoot.templateRoot : ({})
                     parentOrientation: "vertical"
                 }

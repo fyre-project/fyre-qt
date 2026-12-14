@@ -31,6 +31,7 @@ void collectTree(QObject* root, QList<QObject*>& out) {
 }
 
 QQuickItem* findNodeViewByNodeId(QObject* root, qulonglong nodeId) {
+    const QString expected = QString::number(nodeId);
     QList<QObject*> all;
     collectTree(root, all);
     for (QObject* obj : all) {
@@ -39,7 +40,7 @@ QQuickItem* findNodeViewByNodeId(QObject* root, qulonglong nodeId) {
             continue;
         }
         const QVariant v = item->property("nodeId");
-        if (v.isValid() && v.toULongLong() == nodeId
+        if (v.isValid() && v.toString() == expected
             && item->property("isFrozenSnapshot").isValid()) {
             return item;
         }
@@ -123,7 +124,7 @@ private slots:
         QVERIFY(controller.activateElementById(u"counter-inc-10"));
         QVERIFY(controller.activateElementById(u"counter-dec-1"));
 
-        const FyreNode* valNode = controller.session()->store().findByElementId(u"counter-value-text");
+        const fyre::qt::FyreNode* valNode = controller.session()->store().findByElementId(u"counter-value-text");
         QVERIFY(valNode != nullptr);
         QCOMPARE(controller.session()->store().serializeNode(valNode->id).value(QStringLiteral("displayText")).toString(),
                  QStringLiteral("Value: 10"));
@@ -162,7 +163,7 @@ private slots:
         controller.selectRoute(QStringLiteral("/vss"));
 
         const auto targetCardStyle = [&]() {
-            const FyreNode* n = controller.session()->store().findByElementId(u"vss-target-card");
+            const fyre::qt::FyreNode* n = controller.session()->store().findByElementId(u"vss-target-card");
             Q_ASSERT(n != nullptr);
             return n->resolvedStyle;
         };
@@ -194,7 +195,7 @@ private slots:
         QCOMPARE(controller.session()->diagnosticCount(), 0);
     }
 
-    void testFormsTwoWayControls() {
+    void testFormsUnidirectionalControls() {
         ShowcaseController controller;
         controller.selectRoute(QStringLiteral("/forms"));
 
@@ -203,7 +204,7 @@ private slots:
         QVERIFY(controller.editControlById(u"form-radio-cat", QStringLiteral("bool"), true));
         QVERIFY(controller.editControlById(u"form-opacity", QStringLiteral("number"), 80));
 
-        const FyreNode* echo = controller.session()->store().findByElementId(u"form-echo-code");
+        const fyre::qt::FyreNode* echo = controller.session()->store().findByElementId(u"form-echo-code");
         QVERIFY(echo != nullptr);
         const QString echoText = controller.session()->store().serializeNode(echo->id)
                                      .value(QStringLiteral("displayText")).toString();
@@ -231,7 +232,7 @@ private slots:
         controller.session()->respondDialog(true, QStringLiteral("omarchy-main"));
         QVERIFY(!controller.session()->activeDialog().value(QStringLiteral("active")).toBool());
 
-        const FyreNode* resNode = controller.session()->store().findByElementId(u"controls-dialog-result");
+        const fyre::qt::FyreNode* resNode = controller.session()->store().findByElementId(u"controls-dialog-result");
         QVERIFY(resNode != nullptr);
         QVERIFY(controller.session()->store().serializeNode(resNode->id)
                     .value(QStringLiteral("displayText")).toString()
@@ -240,7 +241,7 @@ private slots:
         // Collections filtering
         controller.selectRoute(QStringLiteral("/collections"));
         QVERIFY(controller.activateElementById(u"col-tab-media"));
-        const FyreNode* colBadge = controller.session()->store().findByElementId(u"col-count-badge");
+        const fyre::qt::FyreNode* colBadge = controller.session()->store().findByElementId(u"col-count-badge");
         QVERIFY(colBadge != nullptr);
         QCOMPARE(controller.session()->store().serializeNode(colBadge->id)
                      .value(QStringLiteral("displayText")).toString(),
@@ -300,7 +301,7 @@ private slots:
         QVERIFY(controller.activateElementById(u"lc-offline-hit"));
         QVERIFY(controller.simulatedOffline());
         QVERIFY(!controller.session()->lifecycleTemplateVariant().value(QStringLiteral("active")).toBool());
-        const FyreNode* badge = controller.session()->store().findByElementId(u"lifecycle-status-badge");
+        const fyre::qt::FyreNode* badge = controller.session()->store().findByElementId(u"lifecycle-status-badge");
         QVERIFY(badge != nullptr);
         QVERIFY(controller.session()->store().serializeNode(badge->id)
                     .value(QStringLiteral("displayText")).toString()
@@ -318,10 +319,9 @@ private slots:
         QVERIFY(!controller.session()->lifecycleTemplateVariant().value(QStringLiteral("active")).toBool());
         QCOMPARE(controller.activeRoutePath(), QStringLiteral("/lifecycle"));
 
-        // Simulated HTTP 503 -> Replaces root with <template name="error" presentation="replace">
+        // Simulated HTTP 503 -> Replaces root with <ColumnLayout template="error" presentation="replace">
         QVERIFY(controller.activateElementById(u"lc-http-503"));
         QCOMPARE(controller.session()->connectionState(), QStringLiteral("error"));
-        const QString rootSerialized = QString::number(controller.session()->nodeCount());
         QVERIFY(controller.session()->nodeCount() > 3);
 
         // Retry recovers back to /lifecycle online
@@ -356,8 +356,12 @@ private slots:
         QVERIFY(controller.benchmarkTotalMs() > 0.0);
         QVERIFY(controller.benchmarkP50Ms() > 0.0);
         QVERIFY(controller.benchmarkP95Ms() >= controller.benchmarkP50Ms());
+        qInfo("200-op RenderCommit burst: p50=%.3f ms, p95=%.3f ms, total=%.3f ms",
+              controller.benchmarkP50Ms(),
+              controller.benchmarkP95Ms(),
+              controller.benchmarkTotalMs());
 
-        const FyreNode* lastRow = controller.session()->store().findByElementId(u"bench-row-19");
+        const fyre::qt::FyreNode* lastRow = controller.session()->store().findByElementId(u"bench-row-19");
         QVERIFY(lastRow != nullptr);
         QVERIFY(controller.session()->store().serializeNode(lastRow->id)
                     .value(QStringLiteral("displayText")).toString()
@@ -414,7 +418,7 @@ private slots:
 
         ShowcaseController controller;
         QQmlEngine qmlEngine;
-        FyreEngine::registerQmlImageProvider(&qmlEngine);
+        FyreEngine::registerQmlImageProvider(&qmlEngine, &controller.engine()->imageLoader());
 
         QQmlComponent viewComp(&qmlEngine, QUrl(QStringLiteral("qrc:/qt/qml/Fyre/Qt/FyreView.qml")));
         QVERIFY2(viewComp.isReady(), qPrintable(viewComp.errorString()));
@@ -476,7 +480,7 @@ private slots:
         QQuickWindow win;
         win.resize(980, 760);
         QQmlEngine qmlEngine;
-        FyreEngine::registerQmlImageProvider(&qmlEngine);
+        FyreEngine::registerQmlImageProvider(&qmlEngine, &controller.engine()->imageLoader());
         QQmlComponent viewComp(&qmlEngine, QUrl(QStringLiteral("qrc:/qt/qml/Fyre/Qt/FyreView.qml")));
         QVERIFY2(viewComp.isReady(), qPrintable(viewComp.errorString()));
         std::unique_ptr<QObject> viewObj(viewComp.createWithInitialProperties({
@@ -493,7 +497,7 @@ private slots:
         QCoreApplication::processEvents();
 
         auto findControl = [&](QStringView id, const QString& classNeedle) -> QObject* {
-            const FyreNode* n = controller.session()->store().findByElementId(id);
+            const fyre::qt::FyreNode* n = controller.session()->store().findByElementId(id);
             if (n == nullptr) return nullptr;
             QQuickItem* nv = findNodeViewByNodeId(viewItem, static_cast<qulonglong>(n->id));
             return nv ? findFirstByClassNameContains(nv, classNeedle) : nullptr;
@@ -579,7 +583,7 @@ private slots:
         QQuickWindow win;
         win.resize(980, 760);
         QQmlEngine qmlEngine;
-        FyreEngine::registerQmlImageProvider(&qmlEngine);
+        FyreEngine::registerQmlImageProvider(&qmlEngine, &controller.engine()->imageLoader());
         QQmlComponent viewComp(&qmlEngine, QUrl(QStringLiteral("qrc:/qt/qml/Fyre/Qt/FyreView.qml")));
         QVERIFY2(viewComp.isReady(), qPrintable(viewComp.errorString()));
         std::unique_ptr<QObject> viewObj(viewComp.createWithInitialProperties({
@@ -595,7 +599,7 @@ private slots:
         win.show();
         QCoreApplication::processEvents();
 
-        const FyreNode* modalNode = controller.session()->store().findByElementId(u"nav-modal");
+        const fyre::qt::FyreNode* modalNode = controller.session()->store().findByElementId(u"nav-modal");
         QVERIFY(modalNode != nullptr);
         QQuickItem* modalNv = findNodeViewByNodeId(viewItem, static_cast<qulonglong>(modalNode->id));
         QVERIFY(modalNv != nullptr);
@@ -626,7 +630,7 @@ private slots:
         QQuickWindow win;
         win.resize(980, 760);
         QQmlEngine qmlEngine;
-        FyreEngine::registerQmlImageProvider(&qmlEngine);
+        FyreEngine::registerQmlImageProvider(&qmlEngine, &controller.engine()->imageLoader());
         QQmlComponent viewComp(&qmlEngine, QUrl(QStringLiteral("qrc:/qt/qml/Fyre/Qt/FyreView.qml")));
         QVERIFY2(viewComp.isReady(), qPrintable(viewComp.errorString()));
         std::unique_ptr<QObject> viewObj(viewComp.createWithInitialProperties({
@@ -683,7 +687,7 @@ private slots:
         QQuickWindow win;
         win.resize(1024, 760);
         QQmlEngine qmlEngine;
-        FyreEngine::registerQmlImageProvider(&qmlEngine);
+        FyreEngine::registerQmlImageProvider(&qmlEngine, &controller.engine()->imageLoader());
         QQmlComponent viewComp(&qmlEngine, QUrl(QStringLiteral("qrc:/qt/qml/Fyre/Qt/FyreView.qml")));
         QVERIFY2(viewComp.isReady(), qPrintable(viewComp.errorString()));
         std::unique_ptr<QObject> viewObj(viewComp.createWithInitialProperties({
@@ -700,7 +704,7 @@ private slots:
         QCoreApplication::processEvents();
 
         // Exercise Picker, DatePicker, ColorPicker, Stepper on /graphics
-        const FyreNode* pickerNode = controller.session()->store().findByElementId(u"gfx-picker");
+        const fyre::qt::FyreNode* pickerNode = controller.session()->store().findByElementId(u"gfx-picker");
         QVERIFY(pickerNode != nullptr);
         QQuickItem* pickerNv = findNodeViewByNodeId(viewItem, static_cast<qulonglong>(pickerNode->id));
         QVERIFY(pickerNv != nullptr);
@@ -719,7 +723,7 @@ private slots:
         QCoreApplication::processEvents();
         QCOMPARE(combo->property("currentText").toString(), QStringLiteral("Vulkan"));
 
-        const FyreNode* gfxEcho = controller.session()->store().findByElementId(u"gfx-controls-echo");
+        const fyre::qt::FyreNode* gfxEcho = controller.session()->store().findByElementId(u"gfx-controls-echo");
         QVERIFY(gfxEcho != nullptr);
         const QString gfxEchoText = controller.session()->store().serializeNode(gfxEcho->id)
                                         .value(QStringLiteral("displayText")).toString();
@@ -737,8 +741,8 @@ private slots:
         QVERIFY(controller.activateElementById(u"ctrl-btn-text"));
         QVERIFY(controller.activateElementById(u"ctrl-btn-icon"));
 
-        const FyreNode* ctrlBadge = controller.session()->store().findByElementId(u"ctrl-btn-badge");
-        const FyreNode* ctrlStatus = controller.session()->store().findByElementId(u"ctrl-btn-status");
+        const fyre::qt::FyreNode* ctrlBadge = controller.session()->store().findByElementId(u"ctrl-btn-badge");
+        const fyre::qt::FyreNode* ctrlStatus = controller.session()->store().findByElementId(u"ctrl-btn-status");
         QVERIFY(ctrlBadge != nullptr && ctrlStatus != nullptr);
         QCOMPARE(controller.session()->store().serializeNode(ctrlBadge->id)
                      .value(QStringLiteral("displayText")).toString(),

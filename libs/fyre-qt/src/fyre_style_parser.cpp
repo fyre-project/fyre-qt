@@ -8,7 +8,7 @@
 #include <QMutex>
 #include <QMutexLocker>
 #include <QRegularExpression>
-#include <QUrl>
+#include <QSet>
 
 #include <algorithm>
 #include <cmath>
@@ -20,8 +20,6 @@ namespace fyre::qt {
 
 namespace {
 
-using fyre::bridge::Diagnostic;
-using fyre::bridge::DiagnosticSeverity;
 using fyre::bridge::NodeId;
 
 struct CustomModifierEntry {
@@ -58,6 +56,40 @@ bool isIdentStart(QChar ch) {
 
 bool isIdentChar(QChar ch) {
     return ch.isLetterOrNumber() || ch == u'_' || ch == u'-';
+}
+
+bool isUnquotedDollarToken(QStringView raw) {
+    const QStringView s = raw.trimmed();
+    return s.size() >= 2 && s.front() == u'$' && isIdentStart(s[1]);
+}
+
+bool containsUnquotedDollarReference(QStringView argText) {
+    QChar quote;
+    bool escaped = false;
+    const qsizetype len = argText.size();
+    for (qsizetype i = 0; i < len; ++i) {
+        const QChar ch = argText[i];
+        if (escaped) {
+            escaped = false;
+            continue;
+        }
+        if (!quote.isNull()) {
+            if (ch == u'\\') {
+                escaped = true;
+            } else if (ch == quote) {
+                quote = QChar();
+            }
+            continue;
+        }
+        if (ch == u'"' || ch == u'\'') {
+            quote = ch;
+            continue;
+        }
+        if (ch == u'$' && i + 1 < len && isIdentStart(argText[i + 1])) {
+            return true;
+        }
+    }
+    return false;
 }
 
 QString normalizeModifierName(QStringView rawName) {
@@ -342,18 +374,16 @@ std::optional<double> parseNamedFontTokenSize(QStringView raw) {
     return std::nullopt;
 }
 
-std::optional<QString> parseDollarBinding(QStringView raw) {
-    const QString s = raw.trimmed().toString();
-    if (s.size() >= 2 && s.front() == u'$' && isIdentStart(s[1])) {
-        const QString attr = s.mid(1);
-        for (QChar ch : attr) {
-            if (!isIdentChar(ch)) {
-                return std::nullopt;
-            }
-        }
-        return attr;
+bool isValidAttrName(QStringView raw) {
+    if (raw.isEmpty() || !isIdentStart(raw.front())) {
+        return false;
     }
-    return std::nullopt;
+    for (QChar ch : raw) {
+        if (!isIdentChar(ch)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 ParsedModifierCall parseModifierCall(const QString& modName, QStringView argText) {
@@ -394,16 +424,9 @@ ParsedModifierCall parseModifierCall(const QString& modName, QStringView argText
                     --parenDepth;
                 }
             } else if ((ch == u'=' || ch == u':') && parenDepth == 0) {
-                // Distinguish named parameter `label: value` / `label=value` from URLs like `https://...`
                 const QString candidateKey = part.left(i).trimmed();
-                bool keyValid = !candidateKey.isEmpty() && isIdentStart(candidateKey.front());
-                for (QChar kc : candidateKey) {
-                    if (!isIdentChar(kc)) {
-                        keyValid = false;
-                        break;
-                    }
-                }
-                if (keyValid && !(ch == u':' && i + 2 < part.size() && part[i + 1] == u'/' && part[i + 2] == u'/')) {
+                if (isValidAttrName(candidateKey)
+                    && !(ch == u':' && i + 2 < part.size() && part[i + 1] == u'/' && part[i + 2] == u'/')) {
                     sepPos = i;
                     break;
                 }
@@ -523,7 +546,6 @@ bool applyEdgeInsets(
 
 const QHash<QString, ModifierContext>& builtInModifierContexts() {
     static const QHash<QString, ModifierContext> kMap = {
-        // Generic View modifiers
         {QStringLiteral("color"), ModifierContext::View},
         {QStringLiteral("foreground"), ModifierContext::View},
         {QStringLiteral("foregroundstyle"), ModifierContext::View},
@@ -581,7 +603,7 @@ const QHash<QString, ModifierContext>& builtInModifierContexts() {
         {QStringLiteral("stroke"), ModifierContext::Shape},
         {QStringLiteral("strokeborder"), ModifierContext::Shape},
         {QStringLiteral("trim"), ModifierContext::Shape},
-        // Event & binding modifiers
+        // Event & unidirectional presentation modifiers
         {QStringLiteral("ontapgesture"), ModifierContext::Event},
         {QStringLiteral("onlongpressgesture"), ModifierContext::Event},
         {QStringLiteral("onappear"), ModifierContext::Event},
@@ -639,6 +661,14 @@ bool applySingleModifier(
     FyreQtStyle& style,
     std::optional<NodeId> nodeId,
     QVector<Diagnostic>* diagnostics) {
+    // Reject forbidden $-prefixed two-way binding syntax anywhere in modifier arguments (SPEC §11.1 FYRE-MOD-004)
+    if (containsUnquotedDollarReference(args.rawArgs)) {
+        addWarning(diagnostics, nodeId, DiagnosticCodes::kModifierSyntaxOrBudget,
+            QStringLiteral("Forbidden '$' two-way binding syntax in %1(); use one-way attr(...) and CustomEvent instead.")
+                .arg(modName));
+        return false;
+    }
+
     auto firstArg = [&]() -> QString {
         if (!args.positional.isEmpty()) {
             return args.positional.first();
@@ -649,7 +679,6 @@ bool applySingleModifier(
         return args.rawArgs;
     };
 
-    // Custom registered modifiers take precedence or extend built-ins
     if (const auto custom = lookupCustomModifier(norm); custom.has_value() && custom->handler) {
         QString err;
         if (!custom->handler(args, style, err)) {
@@ -975,9 +1004,10 @@ bool applySingleModifier(
     if (norm == QLatin1StringView("font")) {
         if (const auto sz = parseNamedFontTokenSize(firstArg()); sz.has_value()) {
             style.fontSize = *sz;
-            if (stripLeadingDotEnum(firstArg()).toLower().startsWith(QLatin1StringView("title"))
-                || stripLeadingDotEnum(firstArg()).toLower() == QLatin1StringView("headline")
-                || stripLeadingDotEnum(firstArg()).toLower() == QLatin1StringView("largetitle")) {
+            const QString lowered = stripLeadingDotEnum(firstArg()).toLower();
+            if (lowered.startsWith(QLatin1StringView("title"))
+                || lowered == QLatin1StringView("headline")
+                || lowered == QLatin1StringView("largetitle")) {
                 style.fontWeight = static_cast<int>(QFont::DemiBold);
             }
             return true;
@@ -1290,40 +1320,60 @@ bool applySingleModifier(
         return true;
     }
 
-    // $binding modifiers (sheet, alert, popover, fullScreenCover)
+    // Unidirectional presentation modifiers (sheet, alert, popover, fullScreenCover):
+    // Driven by one-way `attr(...)` / boolean / read-only attribute name; dismiss emits CustomEvent upward.
     if (norm == QLatin1StringView("sheet")
         || norm == QLatin1StringView("alert")
         || norm == QLatin1StringView("popover")
         || norm == QLatin1StringView("fullscreencover")) {
-        const QString rawBinding = args.named.value(QStringLiteral("ispresented"),
+        const QString rawPresented = args.named.value(QStringLiteral("ispresented"),
             args.named.value(QStringLiteral("is_presented"),
-                args.positional.size() >= 2 ? args.positional[1] : firstArg()));
-        const auto attrName = parseDollarBinding(rawBinding);
-        if (!attrName.has_value()) {
-            addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
-                QStringLiteral("Expected $binding in %1(isPresented:).").arg(modName));
+                args.positional.size() >= 2 ? args.positional[1] : firstArg())).trimmed();
+        if (rawPresented.isEmpty() || isUnquotedDollarToken(rawPresented)) {
+            addWarning(diagnostics, nodeId, DiagnosticCodes::kModifierSyntaxOrBudget,
+                QStringLiteral("Invalid isPresented argument '%1' in %2() (use one-way boolean or attr(...)).")
+                    .arg(rawPresented, modName));
             return false;
         }
+
         QString key = norm;
         if (norm == QLatin1StringView("fullscreencover")) {
             key = QStringLiteral("fullScreenCover");
         }
-        QVariantMap b;
-        b.insert(QStringLiteral("kind"), key);
-        b.insert(QStringLiteral("attributeName"), *attrName);
-        b.insert(QStringLiteral("eventName"), *attrName + QStringLiteral("Changed"));
+
+        QVariantMap p;
+        p.insert(QStringLiteral("kind"), key);
+        if (const auto b = parseBool(rawPresented); b.has_value()) {
+            p.insert(QStringLiteral("hasLiteralPresented"), true);
+            p.insert(QStringLiteral("presented"), *b);
+            p.insert(QStringLiteral("attributeName"), QString{});
+        } else if (isValidAttrName(rawPresented)) {
+            p.insert(QStringLiteral("hasLiteralPresented"), false);
+            p.insert(QStringLiteral("presented"), false);
+            p.insert(QStringLiteral("attributeName"), rawPresented);
+        } else {
+            addWarning(diagnostics, nodeId, DiagnosticCodes::kInvalidModifierArg,
+                QStringLiteral("Expected boolean or one-way attribute in %1(isPresented:).").arg(modName));
+            return false;
+        }
+
+        const QString dismissEvent = unquote(args.named.value(
+            QStringLiteral("ondismiss"),
+            args.named.value(QStringLiteral("dismiss"), QStringLiteral("dismiss")))).trimmed();
+        p.insert(QStringLiteral("dismissEvent"), dismissEvent.isEmpty() ? QStringLiteral("dismiss") : dismissEvent);
+
         if (args.named.contains(QStringLiteral("title"))) {
-            b.insert(QStringLiteral("title"), unquote(args.named.value(QStringLiteral("title"))));
-        } else if (!args.positional.isEmpty() && !args.positional.first().startsWith(u'$')) {
-            b.insert(QStringLiteral("title"), unquote(args.positional.first()));
+            p.insert(QStringLiteral("title"), unquote(args.named.value(QStringLiteral("title"))));
+        } else if (!args.positional.isEmpty() && args.positional.first() != rawPresented) {
+            p.insert(QStringLiteral("title"), unquote(args.positional.first()));
         }
         if (args.named.contains(QStringLiteral("actions"))) {
-            b.insert(QStringLiteral("actionsSlot"), unquote(args.named.value(QStringLiteral("actions"))));
+            p.insert(QStringLiteral("actionsSlot"), unquote(args.named.value(QStringLiteral("actions"))));
         }
         if (args.named.contains(QStringLiteral("content"))) {
-            b.insert(QStringLiteral("contentSlot"), unquote(args.named.value(QStringLiteral("content"))));
+            p.insert(QStringLiteral("contentSlot"), unquote(args.named.value(QStringLiteral("content"))));
         }
-        style.bindings.insert(key, b);
+        style.presentations.insert(key, p);
         return true;
     }
 
@@ -1416,7 +1466,7 @@ QVariantMap FyreQtStyle::toVariantMap(const QString& resolvedFontFamilyOverride)
         {QStringLiteral("spacing"), spacing >= 0.0 ? spacing : -1.0},
         {QStringLiteral("elevation"), elevation >= 0.0 ? elevation : 0.0},
         {QStringLiteral("events"), eventHandlers},
-        {QStringLiteral("bindings"), bindings},
+        {QStringLiteral("presentations"), presentations},
         {QStringLiteral("custom"), customProperties},
     };
 }
@@ -1517,7 +1567,6 @@ bool FyreQtStyleParser::probeModifierSignature(QStringView statement) {
     }
     const qsizetype openParen = stmt.indexOf(u'(');
     if (openParen <= 0 || !stmt.endsWith(u')')) {
-        // Bare modifier name check
         return hasModifier(stmt);
     }
     const QString modName = stmt.left(openParen).trimmed();
@@ -1558,8 +1607,7 @@ QString FyreQtStyleParser::expandAttrCalls(
             if (depth == 0) {
                 const QString inner = input.mid(i + 5, close - (i + 5)).trimmed().toString();
                 const QStringList parts = splitTopLevel(inner, u',');
-                QString attrSpec = parts.isEmpty() ? QString{} : parts[0].trimmed();
-                // Strip optional CSS `type(...)` suffix from `attr(name type(*), fallback)`
+                const QString attrSpec = parts.isEmpty() ? QString{} : parts[0].trimmed();
                 const qsizetype spaceIdx = attrSpec.indexOf(u' ');
                 const QString attrName = (spaceIdx > 0) ? attrSpec.left(spaceIdx).trimmed() : attrSpec;
                 const QString fallback = (parts.size() >= 2) ? parts[1].trimmed() : QString{};
@@ -1653,22 +1701,20 @@ FyreQtStyle FyreQtStyleParser::resolveStyle(
     QStringList processed;
     processed.reserve(statements.size());
     qsizetype totalBytes = 0;
+    static const QMap<QString, QString> kEmptyAttrs;
+    const QMap<QString, QString>& attrsRef = elementAttributes != nullptr ? *elementAttributes : kEmptyAttrs;
     for (const QString& rawStmt : statements) {
-        const QString expandedAttr = (elementAttributes != nullptr && !elementAttributes->isEmpty())
-            ? expandAttrCalls(rawStmt, *elementAttributes)
-            : rawStmt;
+        const QString expandedAttr = expandAttrCalls(rawStmt, attrsRef);
         totalBytes += expandedAttr.toUtf8().size();
         processed.append(expandedAttr);
     }
 
-    // Check style byte budget (> 32 KB -> FYRE-MOD-004)
     if (totalBytes > kMaxStyleInputBytes) {
         addWarning(diagnostics, nodeId, DiagnosticCodes::kModifierSyntaxOrBudget,
             QStringLiteral("Style input exceeded 32 KB budget (%1 bytes); style dropped safely.").arg(totalBytes));
         return FyreQtStyle{};
     }
 
-    // Build deterministic LRU cache key (generation + elementCategory + joined statements)
     const QString cacheKeyQ = QString::number(static_cast<int>(elementCategory))
         + QStringLiteral("|")
         + processed.join(QChar(0x1F));
@@ -1756,7 +1802,6 @@ FyreQtStyle FyreQtStyleParser::resolveStyle(
 
         const QString norm = normalizeModifierName(modName);
 
-        // Determine modifier context for VSS §11 partitioning
         ModifierContext modCtx = ModifierContext::View;
         bool knownContext = false;
         if (const auto custom = lookupCustomModifier(norm); custom.has_value()) {
@@ -1784,7 +1829,6 @@ FyreQtStyle FyreQtStyleParser::resolveStyle(
         (void)applySingleModifier(modName, norm, args, style, nodeId, &localDiags);
     }
 
-    // Store in 512-entry LRU cache
     {
         auto& st = parserState();
         QMutexLocker locker(&st.mutex);

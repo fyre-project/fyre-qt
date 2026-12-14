@@ -1,10 +1,9 @@
 #include "fyre/notifications/qt_notifications_capability.h"
 
 #include <QCoreApplication>
-#include <QHash>
-#include <QJsonArray>
-#include <QMutex>
-#include <QMutexLocker>
+#include <QMetaObject>
+#include <QThread>
+#include <QUuid>
 
 #ifdef FYRE_HAS_QT_WIDGETS
 #include <QApplication>
@@ -22,6 +21,15 @@ namespace fyre::notifications {
 
 namespace {
 
+QString normalizePermissionStatus(const QString& raw) {
+    const QString s = raw.trimmed().toLower();
+    if (s == QLatin1StringView("granted") || s == QLatin1StringView("denied")
+        || s == QLatin1StringView("undetermined")) {
+        return s;
+    }
+    return QStringLiteral("denied");
+}
+
 class DefaultQtNotificationProvider final : public NotificationProvider {
 public:
     ~DefaultQtNotificationProvider() override {
@@ -33,17 +41,13 @@ public:
 #endif
     }
 
-    bool requestPermission() override {
-        return true;
+    QString requestPermission() override {
+        return QStringLiteral("granted");
     }
 
-    bool schedule(const NotificationSpec& spec) override {
-        if (spec.id.isEmpty()) {
+    bool post(const NotificationSpec& spec) override {
+        if (spec.title.trimmed().isEmpty()) {
             return false;
-        }
-        {
-            QMutexLocker locker(&m_mutex);
-            m_pending.insert(spec.id, spec);
         }
 
 #if defined(FYRE_HAS_QT_DBUS) && defined(Q_OS_LINUX)
@@ -67,43 +71,43 @@ public:
 #endif
 
 #ifdef FYRE_HAS_QT_WIDGETS
-        if (qobject_cast<QApplication*>(QCoreApplication::instance()) != nullptr
-            && QSystemTrayIcon::isSystemTrayAvailable()) {
-            if (m_trayIcon.isNull()) {
-                m_trayIcon = new QSystemTrayIcon(QCoreApplication::instance());
-                QIcon icon = QApplication::windowIcon();
-                if (icon.isNull()) {
-                    QPixmap px(16, 16);
-                    px.fill(Qt::transparent);
-                    icon = QIcon(px);
+        if (QCoreApplication* app = QCoreApplication::instance()) {
+            auto deliver = [this, spec]() -> bool {
+                if (qobject_cast<QApplication*>(QCoreApplication::instance()) != nullptr
+                    && QSystemTrayIcon::isSystemTrayAvailable()) {
+                    if (m_trayIcon.isNull()) {
+                        m_trayIcon = new QSystemTrayIcon(QCoreApplication::instance());
+                        QIcon icon = QApplication::windowIcon();
+                        if (icon.isNull()) {
+                            QPixmap px(16, 16);
+                            px.fill(Qt::transparent);
+                            icon = QIcon(px);
+                        }
+                        m_trayIcon->setIcon(icon);
+                    }
+                    if (!m_trayIcon->isVisible()) {
+                        m_trayIcon->show();
+                    }
+                    m_trayIcon->showMessage(spec.title, spec.body);
+                    return true;
                 }
-                m_trayIcon->setIcon(icon);
+                return false;
+            };
+            if (QThread::currentThread() == app->thread()) {
+                return deliver();
             }
-            if (!m_trayIcon->isVisible()) {
-                m_trayIcon->show();
-            }
-            m_trayIcon->showMessage(spec.title, spec.body);
-            return true;
+            bool delivered = false;
+            QMetaObject::invokeMethod(
+                app,
+                [&delivered, &deliver]() { delivered = deliver(); },
+                Qt::BlockingQueuedConnection);
+            return delivered;
         }
 #endif
-        return true;
-    }
-
-    bool cancel(const QString& id) override {
-        QMutexLocker locker(&m_mutex);
-        return m_pending.remove(id) > 0;
-    }
-
-    QStringList pendingIds() const override {
-        QMutexLocker locker(&m_mutex);
-        QStringList ids = m_pending.keys();
-        ids.sort(Qt::CaseSensitive);
-        return ids;
+        return false;
     }
 
 private:
-    mutable QMutex m_mutex;
-    QHash<QString, NotificationSpec> m_pending;
 #ifdef FYRE_HAS_QT_WIDGETS
     QPointer<QSystemTrayIcon> m_trayIcon;
 #endif
@@ -120,49 +124,35 @@ QtNotificationsCapability::QtNotificationsCapability(std::shared_ptr<Notificatio
 QJsonObject QtNotificationsCapability::invoke(const QString& method, const QJsonObject& payload) {
     if (method == QLatin1StringView("requestPermission")) {
         return QJsonObject{
-            {QStringLiteral("ok"), true},
-            {QStringLiteral("granted"), m_provider->requestPermission()},
+            {QStringLiteral("status"), normalizePermissionStatus(m_provider->requestPermission())},
         };
     }
-    if (method == QLatin1StringView("schedule")) {
-        NotificationSpec spec;
-        spec.id = payload.value(QStringLiteral("id")).toString();
-        spec.title = payload.value(QStringLiteral("title")).toString();
-        spec.body = payload.value(QStringLiteral("body")).toString();
-        spec.delayMs = std::max(0, payload.value(QStringLiteral("delayMs")).toInt(0));
-        if (spec.id.isEmpty()) {
+
+    if (method == QLatin1StringView("post")) {
+        const QJsonValue titleVal = payload.value(QStringLiteral("title"));
+        if (!titleVal.isString() || titleVal.toString().trimmed().isEmpty()) {
             return QJsonObject{
-                {QStringLiteral("ok"), false},
-                {QStringLiteral("error"), QStringLiteral("INVALID_ID")},
-                {QStringLiteral("message"), QStringLiteral("Notification id is required.")},
+                {QStringLiteral("error"), QStringLiteral("INVALID_PAYLOAD")},
+                {QStringLiteral("message"), QStringLiteral("fyre.notifications.post requires a non-empty string 'title'.")},
             };
         }
-        const bool ok = m_provider->schedule(spec);
+
+        NotificationSpec spec;
+        spec.title = titleVal.toString();
+        spec.body = payload.value(QStringLiteral("body")).toString();
+        spec.id = payload.value(QStringLiteral("id")).toString().trimmed();
+        if (spec.id.isEmpty()) {
+            spec.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        }
+
+        const bool delivered = m_provider->post(spec);
         return QJsonObject{
-            {QStringLiteral("ok"), ok},
-            {QStringLiteral("scheduled"), ok},
+            {QStringLiteral("delivered"), delivered},
             {QStringLiteral("id"), spec.id},
         };
     }
-    if (method == QLatin1StringView("cancel")) {
-        const QString id = payload.value(QStringLiteral("id")).toString();
-        return QJsonObject{
-            {QStringLiteral("ok"), true},
-            {QStringLiteral("cancelled"), m_provider->cancel(id)},
-        };
-    }
-    if (method == QLatin1StringView("listPending")) {
-        QJsonArray arr;
-        for (const QString& id : m_provider->pendingIds()) {
-            arr.append(id);
-        }
-        return QJsonObject{
-            {QStringLiteral("ok"), true},
-            {QStringLiteral("ids"), arr},
-        };
-    }
+
     return QJsonObject{
-        {QStringLiteral("ok"), false},
         {QStringLiteral("error"), QStringLiteral("UNSUPPORTED_METHOD")},
         {QStringLiteral("message"), QStringLiteral("Unknown notifications method '%1'.").arg(method)},
     };

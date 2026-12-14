@@ -1,6 +1,6 @@
 #pragma once
 
-#include "fyre/bridge/profile.h"
+#include "fyre/qt/fyre_qt_types.h"
 
 #include <QString>
 #include <QVariantList>
@@ -10,7 +10,7 @@
 namespace fyre::qt {
 
 struct OmarchyPalette {
-    fyre::bridge::OmarchyTheme theme = fyre::bridge::OmarchyTheme::TokyoNight;
+    OmarchyTheme theme = OmarchyTheme::TokyoNight;
     QString id;
     QString name;
     bool isDark = true;
@@ -37,7 +37,7 @@ struct OmarchyPalette {
     [[nodiscard]] QVariantMap toVariantMap() const;
 };
 
-[[nodiscard]] OmarchyPalette paletteForTheme(fyre::bridge::OmarchyTheme theme);
+[[nodiscard]] OmarchyPalette paletteForTheme(OmarchyTheme theme);
 [[nodiscard]] QVector<OmarchyPalette> allOmarchyPalettes();
 [[nodiscard]] QVariantList allOmarchyPalettesVariant();
 

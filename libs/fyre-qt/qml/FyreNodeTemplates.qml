@@ -30,7 +30,7 @@ QtObject {
             danger: "#f7768e",
             info: "#7dcfff"
         })
-        readonly property var nodeId: 0
+        readonly property string nodeId: ""
         readonly property string parentOrientation: "vertical"
         readonly property bool effectiveFrozen: true
         readonly property bool canDispatchEvents: false
@@ -42,13 +42,21 @@ QtObject {
         readonly property bool isUnknownTag: false
         readonly property string displayText: ""
         readonly property var attrs: ({})
+        readonly property var controlState: null
         readonly property var style: ({})
         readonly property var styleEvents: ({})
-        readonly property var styleBindings: ({})
+        readonly property var stylePresentations: ({})
+        readonly property var styleCustom: ({})
         readonly property var staticChildren: []
         function attrStr(k, f) { return f }
         function attrBool(k, f) { return f }
         function attrNum(k, f) { return f }
+        function effectiveControlText(f) { return f }
+        function effectiveControlBool(f) { return f }
+        function effectiveControlNumber(f) { return f }
+        function effectiveControlSelection(f) { return f }
+        function effectiveControlDate(f) { return f }
+        function effectiveControlColor(f) { return f }
         function effectiveSpacing(f) { return f }
         function childNodeInfoAt(i) { return ({}) }
         function iconGlyph(n) { return "\u25CF" }
@@ -62,6 +70,7 @@ QtObject {
 
         switch (builtInKind) {
         case "column": return columnComp
+        case "lazyColumn": return lazyColumnComp
         case "row": return rowComp
         case "zstack": return zstackComp
         case "grid": return gridComp
@@ -125,6 +134,14 @@ QtObject {
 
     function childNodeInfoAt(hostNode, modelObj, idx) {
         if (!hostNode || !modelObj || idx < 0 || idx >= modelObj.count) return ({})
+        if (typeof modelObj.idAt === "function") {
+            var cid = String(modelObj.idAt(idx) || "")
+            if (cid !== "" && cid !== "0" && hostNode.session) {
+                var proxy = hostNode.session.nodeProxy(cid)
+                return proxy ? proxy.data : hostNode.session.nodeVariant(cid)
+            }
+            return ({})
+        }
         var row = modelObj.get(idx)
         if (!row) return ({})
         if (row.isStatic) {
@@ -132,9 +149,10 @@ QtObject {
             return (kids && idx < kids.length) ? kids[idx] : ({})
         }
         var sess = hostNode.session
-        if (sess && Number(row.childNodeId) > 0) {
-            var _v = sess.dataVersion
-            return sess.nodeVariant(row.childNodeId)
+        var rowId = String(row.childNodeId || "")
+        if (sess && rowId !== "" && rowId !== "0") {
+            var p = sess.nodeProxy(rowId)
+            return p ? p.data : sess.nodeVariant(rowId)
         }
         return ({})
     }
@@ -142,6 +160,60 @@ QtObject {
     // -------------------------------------------------------------------------
     // LAYOUTS & CONTAINERS
     // -------------------------------------------------------------------------
+    property Component lazyColumnComp: Component {
+        Item {
+            readonly property var nodeRoot: (parent && parent.hostNode) ? parent.hostNode : templatesRoot._emptyNode
+            readonly property var childModel: (parent && parent.hostChildModel) ? parent.hostChildModel : templatesRoot._emptyModel
+            readonly property real padT: nodeRoot.style.hasPadding ? Number(nodeRoot.style.padTop) : 0
+            readonly property real padR: nodeRoot.style.hasPadding ? Number(nodeRoot.style.padRight) : 0
+            readonly property real padB: nodeRoot.style.hasPadding ? Number(nodeRoot.style.padBottom) : 0
+            readonly property real padL: nodeRoot.style.hasPadding ? Number(nodeRoot.style.padLeft) : 0
+            readonly property real viewportCap: nodeRoot.style.hasHeight
+                                                ? Number(nodeRoot.style.height)
+                                                : nodeRoot.attrNum("height", 440)
+            implicitWidth: 280 + padL + padR
+            implicitHeight: (childModel && childModel.count > 24)
+                            ? viewportCap
+                            : Math.min(viewportCap, Math.max(40, lazyListView.contentHeight + padT + padB))
+
+            Rectangle {
+                anchors.fill: parent
+                visible: nodeRoot.style.hasBackground || nodeRoot.style.hasBorder
+                color: nodeRoot.style.hasBackground ? nodeRoot.style.background : "transparent"
+                radius: nodeRoot.style.hasRadius ? Number(nodeRoot.style.radius) : 0
+                border.width: nodeRoot.style.hasBorder ? Number(nodeRoot.style.borderWidth) : 0
+                border.color: nodeRoot.style.hasBorder && nodeRoot.style.borderColor !== ""
+                              ? nodeRoot.style.borderColor : nodeRoot.theme.border
+            }
+
+            ListView {
+                id: lazyListView
+                objectName: "fyreVirtualizedListView"
+                anchors.fill: parent
+                anchors.topMargin: parent.padT
+                anchors.rightMargin: parent.padR
+                anchors.bottomMargin: parent.padB
+                anchors.leftMargin: parent.padL
+                clip: true
+                spacing: nodeRoot.effectiveSpacing(10)
+                cacheBuffer: 160
+                reuseItems: true
+                boundsBehavior: Flickable.StopAtBounds
+                model: childModel
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                delegate: FyreChildSlot {
+                    width: lazyListView.width
+                    session: nodeRoot.session
+                    theme: nodeRoot.theme
+                    nodeId: model.isStatic ? "" : String(model.childNodeId)
+                    staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
+                    parentOrientation: "vertical"
+                    isFrozenSnapshot: nodeRoot.effectiveFrozen
+                }
+            }
+        }
+    }
+
     property Component columnComp: Component {
         Item {
             readonly property var nodeRoot: (parent && parent.hostNode) ? parent.hostNode : templatesRoot._emptyNode
@@ -174,7 +246,7 @@ QtObject {
                     delegate: FyreChildSlot {
                         session: nodeRoot.session
                         theme: nodeRoot.theme
-                        nodeId: model.isStatic ? 0 : model.childNodeId
+                        nodeId: model.isStatic ? "" : String(model.childNodeId)
                         staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
                         parentOrientation: "vertical"
                         isFrozenSnapshot: nodeRoot.effectiveFrozen
@@ -216,7 +288,7 @@ QtObject {
                     delegate: FyreChildSlot {
                         session: nodeRoot.session
                         theme: nodeRoot.theme
-                        nodeId: model.isStatic ? 0 : model.childNodeId
+                        nodeId: model.isStatic ? "" : String(model.childNodeId)
                         staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
                         parentOrientation: "horizontal"
                         isFrozenSnapshot: nodeRoot.effectiveFrozen
@@ -279,7 +351,7 @@ QtObject {
                     delegate: FyreChildSlot {
                         session: nodeRoot.session
                         theme: nodeRoot.theme
-                        nodeId: model.isStatic ? 0 : model.childNodeId
+                        nodeId: model.isStatic ? "" : String(model.childNodeId)
                         staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
                         parentOrientation: "zstack"
                         isFrozenSnapshot: nodeRoot.effectiveFrozen
@@ -312,7 +384,7 @@ QtObject {
                 delegate: FyreChildSlot {
                     session: nodeRoot.session
                     theme: nodeRoot.theme
-                    nodeId: model.isStatic ? 0 : model.childNodeId
+                    nodeId: model.isStatic ? "" : String(model.childNodeId)
                     staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
                     parentOrientation: "grid"
                     isFrozenSnapshot: nodeRoot.effectiveFrozen
@@ -332,7 +404,7 @@ QtObject {
                 delegate: FyreChildSlot {
                     session: nodeRoot.session
                     theme: nodeRoot.theme
-                    nodeId: model.isStatic ? 0 : model.childNodeId
+                    nodeId: model.isStatic ? "" : String(model.childNodeId)
                     staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
                     parentOrientation: "flow"
                     isFrozenSnapshot: nodeRoot.effectiveFrozen
@@ -414,7 +486,7 @@ QtObject {
                     function onScrollCommandChanged() {
                         if (!nodeRoot.session || !innerScroll.contentItem) return
                         var cmd = nodeRoot.session.latestScrollCommand
-                        if (!cmd || Number(cmd.nodeId || 0) !== Number(nodeRoot.nodeId)) return
+                        if (!cmd || String(cmd.nodeId || "") !== String(nodeRoot.nodeId)) return
                         var flick = innerScroll.contentItem
                         if (flick.contentY === undefined) return
                         if (cmd.kind === "scrollTo") {
@@ -434,7 +506,7 @@ QtObject {
                         delegate: FyreChildSlot {
                             session: nodeRoot.session
                             theme: nodeRoot.theme
-                            nodeId: model.isStatic ? 0 : model.childNodeId
+                            nodeId: model.isStatic ? "" : String(model.childNodeId)
                             staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
                             parentOrientation: "vertical"
                             isFrozenSnapshot: nodeRoot.effectiveFrozen
@@ -506,7 +578,7 @@ QtObject {
                     delegate: FyreChildSlot {
                         session: nodeRoot.session
                         theme: nodeRoot.theme
-                        nodeId: model.isStatic ? 0 : model.childNodeId
+                        nodeId: model.isStatic ? "" : String(model.childNodeId)
                         staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
                         parentOrientation: "box"
                         isFrozenSnapshot: nodeRoot.effectiveFrozen
@@ -557,7 +629,7 @@ QtObject {
                         visible: Boolean(info && info.templateSlot === "label")
                         session: nodeRoot.session
                         theme: nodeRoot.theme
-                        nodeId: model.isStatic ? 0 : model.childNodeId
+                        nodeId: model.isStatic ? "" : String(model.childNodeId)
                         staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
                         parentOrientation: "horizontal"
                         isFrozenSnapshot: nodeRoot.effectiveFrozen
@@ -578,7 +650,7 @@ QtObject {
                         visible: !(info && info.templateSlot === "label") && (item ? item.nodeVisible : true)
                         session: nodeRoot.session
                         theme: nodeRoot.theme
-                        nodeId: model.isStatic ? 0 : model.childNodeId
+                        nodeId: model.isStatic ? "" : String(model.childNodeId)
                         staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
                         parentOrientation: "vertical"
                         isFrozenSnapshot: nodeRoot.effectiveFrozen
@@ -593,8 +665,8 @@ QtObject {
             readonly property var nodeRoot: (parent && parent.hostNode) ? parent.hostNode : templatesRoot._emptyNode
             readonly property var childModel: (parent && parent.hostChildModel) ? parent.hostChildModel : templatesRoot._emptyModel
             id: dgBox
-            property bool localExpanded: nodeRoot.attrBool("isExpanded", nodeRoot.attrBool("expanded", false))
-            readonly property bool incomingExpanded: nodeRoot.attrBool("isExpanded", nodeRoot.attrBool("expanded", false))
+            property bool localExpanded: nodeRoot.effectiveControlBool(nodeRoot.attrBool("isExpanded", nodeRoot.attrBool("expanded", false)))
+            readonly property bool incomingExpanded: nodeRoot.effectiveControlBool(nodeRoot.attrBool("isExpanded", nodeRoot.attrBool("expanded", false)))
             onIncomingExpandedChanged: localExpanded = incomingExpanded
 
             implicitWidth: dgCol.implicitWidth + 28
@@ -617,7 +689,7 @@ QtObject {
                         dgBox.localExpanded = !dgBox.localExpanded
                         if (nodeRoot.canDispatchEvents) {
                             nodeRoot.session.editControl(nodeRoot.nodeId, "bool", dgBox.localExpanded)
-                            nodeRoot.session.updateBinding(nodeRoot.nodeId, "isExpanded", dgBox.localExpanded, "change")
+                            nodeRoot.session.dispatchCustomEvent(nodeRoot.nodeId, "change", { expanded: dgBox.localExpanded })
                         }
                     }
                     background: Rectangle {
@@ -652,7 +724,7 @@ QtObject {
                         delegate: FyreChildSlot {
                             session: nodeRoot.session
                             theme: nodeRoot.theme
-                            nodeId: model.isStatic ? 0 : model.childNodeId
+                            nodeId: model.isStatic ? "" : String(model.childNodeId)
                             staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
                             parentOrientation: "vertical"
                             isFrozenSnapshot: nodeRoot.effectiveFrozen
@@ -685,7 +757,7 @@ QtObject {
                     delegate: FyreChildSlot {
                         session: nodeRoot.session
                         theme: nodeRoot.theme
-                        nodeId: model.isStatic ? 0 : model.childNodeId
+                        nodeId: model.isStatic ? "" : String(model.childNodeId)
                         staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
                         parentOrientation: "vertical"
                         isFrozenSnapshot: nodeRoot.effectiveFrozen
@@ -729,7 +801,7 @@ QtObject {
                     visible: Boolean(info && info.templateSlot === "header")
                     session: nodeRoot.session
                     theme: nodeRoot.theme
-                    nodeId: model.isStatic ? 0 : model.childNodeId
+                    nodeId: model.isStatic ? "" : String(model.childNodeId)
                     staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
                     parentOrientation: "horizontal"
                     isFrozenSnapshot: nodeRoot.effectiveFrozen
@@ -757,7 +829,7 @@ QtObject {
                             visible: slotName !== "header" && slotName !== "footer" && (item ? item.nodeVisible : true)
                             session: nodeRoot.session
                             theme: nodeRoot.theme
-                            nodeId: model.isStatic ? 0 : model.childNodeId
+                            nodeId: model.isStatic ? "" : String(model.childNodeId)
                             staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
                             parentOrientation: "vertical"
                             isFrozenSnapshot: nodeRoot.effectiveFrozen
@@ -778,7 +850,7 @@ QtObject {
                     visible: Boolean(info && info.templateSlot === "footer")
                     session: nodeRoot.session
                     theme: nodeRoot.theme
-                    nodeId: model.isStatic ? 0 : model.childNodeId
+                    nodeId: model.isStatic ? "" : String(model.childNodeId)
                     staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
                     parentOrientation: "horizontal"
                     isFrozenSnapshot: nodeRoot.effectiveFrozen
@@ -791,49 +863,58 @@ QtObject {
         Rectangle {
             readonly property var nodeRoot: (parent && parent.hostNode) ? parent.hostNode : templatesRoot._emptyNode
             readonly property var childModel: (parent && parent.hostChildModel) ? parent.hostChildModel : templatesRoot._emptyModel
-            implicitWidth: listCol.implicitWidth + 4
-            implicitHeight: listCol.implicitHeight + 4
-            radius: 10
+            readonly property real viewportCap: nodeRoot.style.hasHeight
+                                                ? Number(nodeRoot.style.height)
+                                                : nodeRoot.attrNum("height", 440)
+            implicitWidth: 280
+            implicitHeight: (childModel && childModel.count > 24)
+                            ? viewportCap
+                            : Math.min(viewportCap, Math.max(44, listView.contentHeight + 4))
+            radius: nodeRoot.style.hasRadius ? Number(nodeRoot.style.radius) : 10
             color: nodeRoot.style.hasBackground ? nodeRoot.style.background : nodeRoot.theme.surfaceBg
             border.width: 1
             border.color: nodeRoot.theme.border
             clip: true
 
-            ColumnLayout {
-                id: listCol
+            ListView {
+                id: listView
+                objectName: "fyreVirtualizedListView"
                 anchors.fill: parent
                 anchors.margins: 2
+                clip: true
                 spacing: 0
+                cacheBuffer: 160
+                reuseItems: true
+                boundsBehavior: Flickable.StopAtBounds
+                model: childModel
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
-                Repeater {
-                    model: childModel
-                    delegate: ColumnLayout {
-                        Layout.fillWidth: true
-                        spacing: 0
-                        Item {
-                            Layout.fillWidth: true
-                            implicitHeight: rowSlot.implicitHeight + 16
-                            FyreChildSlot {
-                                id: rowSlot
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                anchors.verticalCenter: parent.verticalCenter
-                                anchors.leftMargin: 12
-                                anchors.rightMargin: 12
-                                session: nodeRoot.session
-                                theme: nodeRoot.theme
-                                nodeId: model.isStatic ? 0 : model.childNodeId
-                                staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
-                                parentOrientation: "vertical"
-                                isFrozenSnapshot: nodeRoot.effectiveFrozen
-                            }
+                delegate: Column {
+                    width: listView.width
+                    spacing: 0
+                    Item {
+                        width: parent.width
+                        height: Math.max(36, rowSlot.implicitHeight + 16)
+                        FyreChildSlot {
+                            id: rowSlot
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            anchors.leftMargin: 12
+                            anchors.rightMargin: 12
+                            session: nodeRoot.session
+                            theme: nodeRoot.theme
+                            nodeId: model.isStatic ? "" : String(model.childNodeId)
+                            staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
+                            parentOrientation: "vertical"
+                            isFrozenSnapshot: nodeRoot.effectiveFrozen
                         }
-                        Rectangle {
-                            Layout.fillWidth: true
-                            height: 1
-                            visible: index < childModel.count - 1
-                            color: nodeRoot.theme.border
-                        }
+                    }
+                    Rectangle {
+                        width: parent.width
+                        height: 1
+                        visible: index < childModel.count - 1
+                        color: nodeRoot.theme.border
                     }
                 }
             }
@@ -842,14 +923,21 @@ QtObject {
 
     property Component tableComp: Component {
         Rectangle {
+            id: tblBox
             readonly property var nodeRoot: (parent && parent.hostNode) ? parent.hostNode : templatesRoot._emptyNode
             readonly property var childModel: (parent && parent.hostChildModel) ? parent.hostChildModel : templatesRoot._emptyModel
             readonly property var headerList: {
                 var raw = nodeRoot.attrStr("headers", "")
                 return raw !== "" ? raw.split(",") : []
             }
-            implicitWidth: Math.max(260, tblCol.implicitWidth)
-            implicitHeight: tblCol.implicitHeight
+            readonly property real headerHeight: headerList.length > 0 ? 34 : 0
+            readonly property real viewportCap: nodeRoot.style.hasHeight
+                                                ? Number(nodeRoot.style.height)
+                                                : nodeRoot.attrNum("height", 440)
+            implicitWidth: 320
+            implicitHeight: (childModel && childModel.count > 24)
+                            ? viewportCap
+                            : Math.min(viewportCap, Math.max(headerHeight + 44, headerHeight + tblListView.contentHeight + 4))
             radius: 10
             color: nodeRoot.theme.surfaceBg
             border.width: 1
@@ -863,7 +951,7 @@ QtObject {
 
                 Rectangle {
                     Layout.fillWidth: true
-                    visible: parent.parent.headerList.length > 0
+                    visible: tblBox.headerList.length > 0
                     implicitHeight: visible ? 34 : 0
                     color: nodeRoot.theme.surfaceElevated
                     RowLayout {
@@ -872,7 +960,7 @@ QtObject {
                         anchors.rightMargin: 12
                         spacing: 12
                         Repeater {
-                            model: parent.parent.parent.parent.headerList
+                            model: tblBox.headerList
                             delegate: Text {
                                 Layout.fillWidth: true
                                 text: String(modelData).trim()
@@ -885,15 +973,26 @@ QtObject {
                     }
                 }
 
-                Repeater {
+                ListView {
+                    id: tblListView
+                    objectName: "fyreVirtualizedListView"
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    clip: true
+                    spacing: 0
+                    cacheBuffer: 160
+                    reuseItems: true
+                    boundsBehavior: Flickable.StopAtBounds
                     model: childModel
-                    delegate: ColumnLayout {
-                        Layout.fillWidth: true
+                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                    delegate: Column {
+                        width: tblListView.width
                         spacing: 0
-                        Rectangle { Layout.fillWidth: true; height: 1; color: nodeRoot.theme.border }
+                        Rectangle { width: parent.width; height: 1; color: nodeRoot.theme.border }
                         Item {
-                            Layout.fillWidth: true
-                            implicitHeight: tblRowSlot.implicitHeight + 14
+                            width: parent.width
+                            height: Math.max(34, tblRowSlot.implicitHeight + 14)
                             FyreChildSlot {
                                 id: tblRowSlot
                                 anchors.left: parent.left
@@ -903,7 +1002,7 @@ QtObject {
                                 anchors.rightMargin: 12
                                 session: nodeRoot.session
                                 theme: nodeRoot.theme
-                                nodeId: model.isStatic ? 0 : model.childNodeId
+                                nodeId: model.isStatic ? "" : String(model.childNodeId)
                                 staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
                                 parentOrientation: "horizontal"
                                 isFrozenSnapshot: nodeRoot.effectiveFrozen
@@ -939,7 +1038,7 @@ QtObject {
                 delegate: FyreChildSlot {
                     session: nodeRoot.session
                     theme: nodeRoot.theme
-                    nodeId: model.isStatic ? 0 : model.childNodeId
+                    nodeId: model.isStatic ? "" : String(model.childNodeId)
                     staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
                     parentOrientation: "horizontal"
                     isFrozenSnapshot: nodeRoot.effectiveFrozen
@@ -972,7 +1071,7 @@ QtObject {
                         anchors.margins: 4
                         session: nodeRoot.session
                         theme: nodeRoot.theme
-                        nodeId: model.isStatic ? 0 : model.childNodeId
+                        nodeId: model.isStatic ? "" : String(model.childNodeId)
                         staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
                         parentOrientation: "vertical"
                         isFrozenSnapshot: nodeRoot.effectiveFrozen
@@ -1006,7 +1105,7 @@ QtObject {
                         anchors.margins: 4
                         session: nodeRoot.session
                         theme: nodeRoot.theme
-                        nodeId: model.isStatic ? 0 : model.childNodeId
+                        nodeId: model.isStatic ? "" : String(model.childNodeId)
                         staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
                         parentOrientation: "vertical"
                         isFrozenSnapshot: nodeRoot.effectiveFrozen
@@ -1065,7 +1164,7 @@ QtObject {
                         Layout.alignment: Qt.AlignHCenter
                         session: nodeRoot.session
                         theme: nodeRoot.theme
-                        nodeId: model.isStatic ? 0 : model.childNodeId
+                        nodeId: model.isStatic ? "" : String(model.childNodeId)
                         staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
                         parentOrientation: "vertical"
                         isFrozenSnapshot: nodeRoot.effectiveFrozen
@@ -1141,7 +1240,7 @@ QtObject {
                         delegate: FyreChildSlot {
                             session: nodeRoot.session
                             theme: nodeRoot.theme
-                            nodeId: model.isStatic ? 0 : model.childNodeId
+                            nodeId: model.isStatic ? "" : String(model.childNodeId)
                             staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
                             parentOrientation: "box"
                             isFrozenSnapshot: nodeRoot.effectiveFrozen
@@ -1464,7 +1563,7 @@ QtObject {
             readonly property var nodeRoot: (parent && parent.hostNode) ? parent.hostNode : templatesRoot._emptyNode
             readonly property var childModel: (parent && parent.hostChildModel) ? parent.hostChildModel : templatesRoot._emptyModel
             id: tf
-            readonly property string incomingVal: nodeRoot.attrStr("value", nodeRoot.attrStr("text", ""))
+            readonly property string incomingVal: nodeRoot.effectiveControlText("")
             property var unackedTexts: []
             implicitWidth: 240
             implicitHeight: 38
@@ -1538,7 +1637,7 @@ QtObject {
             readonly property var nodeRoot: (parent && parent.hostNode) ? parent.hostNode : templatesRoot._emptyNode
             readonly property var childModel: (parent && parent.hostChildModel) ? parent.hostChildModel : templatesRoot._emptyModel
             id: taBox
-            readonly property string incomingVal: nodeRoot.attrStr("value", nodeRoot.displayText)
+            readonly property string incomingVal: nodeRoot.effectiveControlText(nodeRoot.displayText)
             implicitWidth: 280
             implicitHeight: nodeRoot.attrNum("height", 84)
             radius: nodeRoot.style.hasRadius ? Number(nodeRoot.style.radius) : 8
@@ -1622,7 +1721,7 @@ QtObject {
             readonly property var nodeRoot: (parent && parent.hostNode) ? parent.hostNode : templatesRoot._emptyNode
             readonly property var childModel: (parent && parent.hostChildModel) ? parent.hostChildModel : templatesRoot._emptyModel
             id: sw
-            readonly property bool incomingChecked: nodeRoot.attrBool("checked", nodeRoot.attrBool("isOn", false))
+            readonly property bool incomingChecked: nodeRoot.effectiveControlBool(nodeRoot.attrBool("checked", nodeRoot.attrBool("isOn", false)))
             text: nodeRoot.displayText
             enabled: !nodeRoot.attrBool("disabled", false) && !nodeRoot.effectiveFrozen
 
@@ -1679,7 +1778,7 @@ QtObject {
             readonly property var nodeRoot: (parent && parent.hostNode) ? parent.hostNode : templatesRoot._emptyNode
             readonly property var childModel: (parent && parent.hostChildModel) ? parent.hostChildModel : templatesRoot._emptyModel
             id: cb
-            readonly property bool incomingChecked: nodeRoot.attrBool("checked", false)
+            readonly property bool incomingChecked: nodeRoot.effectiveControlBool(nodeRoot.attrBool("checked", false))
             text: nodeRoot.displayText
             enabled: !nodeRoot.attrBool("disabled", false) && !nodeRoot.effectiveFrozen
 
@@ -1732,7 +1831,7 @@ QtObject {
             readonly property var nodeRoot: (parent && parent.hostNode) ? parent.hostNode : templatesRoot._emptyNode
             readonly property var childModel: (parent && parent.hostChildModel) ? parent.hostChildModel : templatesRoot._emptyModel
             id: rb
-            readonly property bool incomingChecked: nodeRoot.attrBool("checked", false)
+            readonly property bool incomingChecked: nodeRoot.effectiveControlBool(nodeRoot.attrBool("checked", false))
             text: nodeRoot.displayText
             autoExclusive: false
             enabled: !nodeRoot.attrBool("disabled", false) && !nodeRoot.effectiveFrozen
@@ -1790,7 +1889,7 @@ QtObject {
             from: nodeRoot.attrNum("from", nodeRoot.attrNum("min", 0))
             to: nodeRoot.attrNum("to", nodeRoot.attrNum("max", 100))
             stepSize: nodeRoot.attrNum("stepSize", nodeRoot.attrNum("step", 1))
-            readonly property real incomingValue: nodeRoot.attrNum("value", from)
+            readonly property real incomingValue: nodeRoot.effectiveControlNumber(from)
             enabled: !nodeRoot.attrBool("disabled", false) && !nodeRoot.effectiveFrozen
             implicitWidth: 220
             implicitHeight: 28
@@ -1860,7 +1959,7 @@ QtObject {
                 from: Math.round(nodeRoot.attrNum("from", nodeRoot.attrNum("min", 0)))
                 to: Math.round(nodeRoot.attrNum("to", nodeRoot.attrNum("max", 100)))
                 stepSize: Math.max(1, Math.round(nodeRoot.attrNum("stepSize", nodeRoot.attrNum("step", 1))))
-                readonly property int incomingValue: Math.round(nodeRoot.attrNum("value", from))
+                readonly property int incomingValue: Math.round(nodeRoot.effectiveControlNumber(from))
                 enabled: !nodeRoot.attrBool("disabled", false) && !nodeRoot.effectiveFrozen
 
                 Component.onCompleted: value = incomingValue
@@ -1922,7 +2021,7 @@ QtObject {
 
             property var cachedOptions: []
             property string lastOptionsKey: ""
-            readonly property string incomingSelection: nodeRoot.attrStr("selection", nodeRoot.attrStr("value", ""))
+            readonly property string incomingSelection: nodeRoot.effectiveControlSelection("")
             readonly property string computedOptionsKey: {
                 var raw = nodeRoot.attrStr("options", "")
                 if (raw !== "") return "attr:" + raw
@@ -2099,8 +2198,9 @@ QtObject {
                         readonly property var childInfo: templatesRoot.childNodeInfoAt(nodeRoot, childModel, index)
                         text: childInfo && childInfo.displayText ? String(childInfo.displayText) : ("Item " + (index + 1))
                         onTriggered: {
-                            if (nodeRoot.canDispatchEvents && !model.isStatic && Number(model.childNodeId) > 0) {
-                                nodeRoot.session.activate(model.childNodeId)
+                            var targetChildId = String(model.childNodeId || "")
+                            if (nodeRoot.canDispatchEvents && !model.isStatic && targetChildId !== "" && targetChildId !== "0") {
+                                nodeRoot.session.activate(targetChildId)
                             }
                         }
                         contentItem: Text {
@@ -2133,7 +2233,7 @@ QtObject {
             }
             TextField {
                 id: dpField
-                readonly property string incomingDate: nodeRoot.attrStr("value", nodeRoot.attrStr("selection", "2026-01-01"))
+                readonly property string incomingDate: nodeRoot.effectiveControlDate("2026-01-01")
                 property var unackedTexts: []
                 implicitWidth: 150
                 implicitHeight: 36
@@ -2189,7 +2289,7 @@ QtObject {
             readonly property var childModel: (parent && parent.hostChildModel) ? parent.hostChildModel : templatesRoot._emptyModel
             id: cpRow
             spacing: 10
-            readonly property string incomingHex: nodeRoot.attrStr("value", nodeRoot.attrStr("selection", "#7aa2f7"))
+            readonly property string incomingHex: nodeRoot.effectiveControlColor("#7aa2f7")
             property string currentHex: "#7aa2f7"
             readonly property var presets: ["#7aa2f7", "#9ece6a", "#e0af68", "#f7768e", "#bb9af7", "#7dcfff"]
 
@@ -2355,7 +2455,7 @@ QtObject {
                     delegate: FyreChildSlot {
                         session: nodeRoot.session
                         theme: nodeRoot.theme
-                        nodeId: model.isStatic ? 0 : model.childNodeId
+                        nodeId: model.isStatic ? "" : String(model.childNodeId)
                         staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
                         parentOrientation: "horizontal"
                         isFrozenSnapshot: nodeRoot.effectiveFrozen
@@ -2465,7 +2565,7 @@ QtObject {
                         visible: index === tvCol.activeIdx
                         session: nodeRoot.session
                         theme: nodeRoot.theme
-                        nodeId: model.isStatic ? 0 : model.childNodeId
+                        nodeId: model.isStatic ? "" : String(model.childNodeId)
                         staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
                         parentOrientation: "vertical"
                         isFrozenSnapshot: nodeRoot.effectiveFrozen
@@ -2574,35 +2674,79 @@ QtObject {
             readonly property var childModel: (parent && parent.hostChildModel) ? parent.hostChildModel : templatesRoot._emptyModel
             id: imgBox
             readonly property string imgSrc: nodeRoot.attrStr("source", nodeRoot.attrStr("src", ""))
+            readonly property var loaderObj: nodeRoot.session ? nodeRoot.session.imageLoader : null
             readonly property bool isSimulated404: imgSrc === "image://fyre/broken" || imgSrc.endsWith("/broken")
             readonly property string fallbackLabel: nodeRoot.attrStr("errorText", "Asset unavailable (404)")
+            property string currentPhase: "empty"
+            property string safeSource: ""
+
+            function syncImageSource() {
+                if (imgSrc === "" || isSimulated404) {
+                    currentPhase = "failure"
+                    safeSource = ""
+                    return
+                }
+                if (imgSrc.indexOf("image://fyre/") === 0) {
+                    currentPhase = "success"
+                    safeSource = imgSrc
+                    return
+                }
+                if (loaderObj) {
+                    currentPhase = String(loaderObj.phaseForUrl(imgSrc))
+                    safeSource = String(loaderObj.resolvedImageSource(imgSrc))
+                    if (currentPhase === "empty" && safeSource !== "") {
+                        loaderObj.requestLoad(imgSrc)
+                        currentPhase = String(loaderObj.phaseForUrl(imgSrc))
+                    }
+                } else {
+                    currentPhase = "failure"
+                    safeSource = ""
+                }
+            }
+
+            Component.onCompleted: syncImageSource()
+            onImgSrcChanged: syncImageSource()
+
+            Connections {
+                target: imgBox.loaderObj
+                function onImagePhaseChanged(url, phase) {
+                    if (String(url) === imgBox.imgSrc) {
+                        imgBox.syncImageSource()
+                    }
+                }
+            }
+
             implicitWidth: nodeRoot.style.hasWidth ? Number(nodeRoot.style.width) : nodeRoot.attrNum("width", 260)
             implicitHeight: nodeRoot.style.hasHeight ? Number(nodeRoot.style.height) : nodeRoot.attrNum("height", 150)
             radius: nodeRoot.style.hasRadius ? Number(nodeRoot.style.radius) : 10
             color: nodeRoot.theme.surfaceInput
             border.width: 1
-            border.color: (imgBox.isSimulated404 || img.status === Image.Error) ? nodeRoot.theme.danger : nodeRoot.theme.border
+            border.color: (imgBox.isSimulated404 || imgBox.currentPhase === "failure" || img.status === Image.Error)
+                          ? nodeRoot.theme.danger
+                          : nodeRoot.theme.border
             clip: true
 
             Image {
                 id: img
                 readonly property real dpr: Screen.devicePixelRatio > 0 ? Screen.devicePixelRatio : 1.0
                 anchors.fill: parent
-                source: imgBox.isSimulated404 ? "" : imgBox.imgSrc
+                source: (imgBox.currentPhase === "success" && imgBox.safeSource !== "") ? imgBox.safeSource : ""
                 sourceSize.width: Math.max(1, Math.round((width > 0 ? width : imgBox.implicitWidth) * dpr))
                 sourceSize.height: Math.max(1, Math.round((height > 0 ? height : imgBox.implicitHeight) * dpr))
                 fillMode: nodeRoot.style.contentMode === "fit"
                           ? Image.PreserveAspectFit
-                          : (nodeRoot.style.contentMode === "stretch" ? Image.Stretch : Image.PreserveAspectCrop)
+                          : (nodeRoot.style.contentMode === "fill"
+                             ? Image.PreserveAspectCrop
+                             : (Boolean(nodeRoot.style.resizable) ? Image.Stretch : Image.PreserveAspectCrop))
                 asynchronous: true
                 smooth: true
                 mipmap: true
-                visible: !imgBox.isSimulated404 && status === Image.Ready
+                visible: !imgBox.isSimulated404 && imgBox.currentPhase === "success" && status === Image.Ready
             }
 
             ColumnLayout {
                 anchors.centerIn: parent
-                visible: imgBox.isSimulated404 || img.status === Image.Error || imgBox.imgSrc === ""
+                visible: imgBox.isSimulated404 || imgBox.currentPhase === "failure" || img.status === Image.Error || imgBox.imgSrc === ""
                 spacing: 6
 
                 Text {
@@ -2716,7 +2860,11 @@ QtObject {
                     source: asyncHost.resolvedSource
                     sourceSize.width: Math.max(1, Math.round((width > 0 ? width : asyncHost.implicitWidth) * dpr))
                     sourceSize.height: Math.max(1, Math.round((height > 0 ? height : asyncHost.implicitHeight) * dpr))
-                    fillMode: nodeRoot.style.contentMode === "fit" ? Image.PreserveAspectFit : Image.PreserveAspectCrop
+                    fillMode: nodeRoot.style.contentMode === "fit"
+                              ? Image.PreserveAspectFit
+                              : (nodeRoot.style.contentMode === "fill"
+                                 ? Image.PreserveAspectCrop
+                                 : (Boolean(nodeRoot.style.resizable) ? Image.Stretch : Image.PreserveAspectCrop))
                     asynchronous: true
                     smooth: true
                     mipmap: true
@@ -2752,7 +2900,7 @@ QtObject {
                                  || (slotName === "phase.failure" && asyncHost.currentPhase === "failure")
                         session: nodeRoot.session
                         theme: nodeRoot.theme
-                        nodeId: model.isStatic ? 0 : model.childNodeId
+                        nodeId: model.isStatic ? "" : String(model.childNodeId)
                         staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
                         parentOrientation: "vertical"
                         isFrozenSnapshot: nodeRoot.effectiveFrozen
@@ -3018,7 +3166,7 @@ QtObject {
                         delegate: FyreChildSlot {
                             session: nodeRoot.session
                             theme: nodeRoot.theme
-                            nodeId: model.isStatic ? 0 : model.childNodeId
+                            nodeId: model.isStatic ? "" : String(model.childNodeId)
                             staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
                             parentOrientation: "vertical"
                             isFrozenSnapshot: nodeRoot.effectiveFrozen
@@ -3076,7 +3224,7 @@ QtObject {
                     delegate: FyreChildSlot {
                         session: nodeRoot.session
                         theme: nodeRoot.theme
-                        nodeId: model.isStatic ? 0 : model.childNodeId
+                        nodeId: model.isStatic ? "" : String(model.childNodeId)
                         staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
                         parentOrientation: "vertical"
                         isFrozenSnapshot: nodeRoot.effectiveFrozen
@@ -3209,7 +3357,7 @@ QtObject {
                         delegate: FyreChildSlot {
                             session: nodeRoot.session
                             theme: nodeRoot.theme
-                            nodeId: model.isStatic ? 0 : model.childNodeId
+                            nodeId: model.isStatic ? "" : String(model.childNodeId)
                             staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
                             parentOrientation: "vertical"
                             isFrozenSnapshot: nodeRoot.effectiveFrozen
@@ -3264,7 +3412,7 @@ QtObject {
                     delegate: FyreChildSlot {
                         session: nodeRoot.session
                         theme: nodeRoot.theme
-                        nodeId: model.isStatic ? 0 : model.childNodeId
+                        nodeId: model.isStatic ? "" : String(model.childNodeId)
                         staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
                         parentOrientation: "vertical"
                         isFrozenSnapshot: nodeRoot.effectiveFrozen

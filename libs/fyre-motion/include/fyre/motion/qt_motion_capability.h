@@ -2,23 +2,35 @@
 
 #include "fyre/qt/fyre_capabilities.h"
 
+#include <memory>
 #include <optional>
 
 namespace fyre::motion {
 
-struct MotionReading {
+struct AccelerationSample {
     double x = 0.0;
     double y = 0.0;
     double z = 0.0;
-    qint64 timestampMs = 0;
+};
+
+struct RotationRateSample {
+    double alpha = 0.0;
+    double beta = 0.0;
+    double gamma = 0.0;
+};
+
+struct MotionSnapshot {
+    AccelerationSample acceleration;
+    RotationRateSample rotationRate;
+    double timestamp = 0.0;
 };
 
 class MotionProvider {
 public:
     virtual ~MotionProvider() = default;
     [[nodiscard]] virtual bool isAvailable() const = 0;
-    [[nodiscard]] virtual std::optional<MotionReading> accelerometerReading() = 0;
-    [[nodiscard]] virtual std::optional<MotionReading> gyroscopeReading() = 0;
+    [[nodiscard]] virtual bool isPermissionDenied() const { return false; }
+    [[nodiscard]] virtual std::optional<MotionSnapshot> currentMotion() = 0;
 };
 
 class QtMotionCapability final : public fyre::qt::FyreCapabilityProvider {

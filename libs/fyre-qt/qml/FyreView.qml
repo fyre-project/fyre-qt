@@ -29,7 +29,8 @@ Item {
         info: "#7dcfff"
     })
 
-    readonly property var currentRootId: session ? session.rootNodeId : 0
+    readonly property string currentRootId: session ? String(session.rootNodeId || "") : ""
+    readonly property bool hasValidRoot: currentRootId !== "" && currentRootId !== "0"
     readonly property var currentGeneration: session ? session.rootGeneration : 0
     readonly property var navCoord: session ? session.navigation : null
     readonly property bool reducedMotion: Boolean(session && session.reducedMotion)
@@ -54,15 +55,15 @@ Item {
         }
     }
 
-    function findNodeViewById(item, targetId) {
-        if (!item || targetId <= 0) return null
-        if (item.hasNodePayload !== undefined && Number(item.nodeId) === targetId) {
+    function findNodeViewById(item, targetIdStr) {
+        if (!item || !targetIdStr || targetIdStr === "" || targetIdStr === "0") return null
+        if (item.hasNodePayload !== undefined && String(item.nodeId) === String(targetIdStr)) {
             return item
         }
         var kids = item.children
         if (kids && kids.length) {
             for (var i = 0; i < kids.length; ++i) {
-                var found = findNodeViewById(kids[i], targetId)
+                var found = findNodeViewById(kids[i], targetIdStr)
                 if (found) return found
             }
         }
@@ -76,7 +77,6 @@ Item {
         anchors.right: parent.right
         spacing: 0
 
-        // Non-blocking offline status banner
         Rectangle {
             width: parent.width
             visible: viewRoot.showOfflineBanner
@@ -127,7 +127,6 @@ Item {
             }
         }
 
-        // Non-blocking navigation error banner (FYRE-NAV-001..003), suppressed during full lifecycle overlays
         Rectangle {
             width: parent.width
             visible: viewRoot.showNavErrorBanner
@@ -214,7 +213,6 @@ Item {
         }
     }
 
-    // StackView driving push/replace/popToRoot transitions without live-DOM ghost-fade
     StackView {
         id: navStack
         anchors.top: topBanners.bottom
@@ -284,7 +282,7 @@ Item {
             StackView.onRemoved: rootHostLoader.active = false
 
             function reportPageScroll() {
-                if (!viewRoot.session || Number(viewRoot.currentRootId) <= 0 || !pageScroll.contentItem) return
+                if (!viewRoot.session || !viewRoot.hasValidRoot || !pageScroll.contentItem) return
                 var flick = pageScroll.contentItem
                 if (flick.contentY === undefined) return
                 viewRoot.session.reportScrollMetrics(
@@ -302,10 +300,10 @@ Item {
                 var flick = pageScroll.contentItem
                 if (flick.contentY === undefined) return
                 var maxY = Math.max(0, flick.contentHeight - pageScroll.availableHeight)
-                var targetId = Number(cmd.nodeId || 0)
+                var targetIdStr = String(cmd.nodeId || "")
 
                 if (cmd.kind === "scrollTo") {
-                    if (targetId === 0 || targetId === Number(viewRoot.currentRootId)) {
+                    if (targetIdStr === "" || targetIdStr === "0" || targetIdStr === viewRoot.currentRootId) {
                         flick.contentY = Math.max(0, Math.min(maxY, Number(cmd.y || 0)))
                     }
                 } else if (cmd.kind === "scrollIntoView") {
@@ -314,13 +312,13 @@ Item {
                     var targetY = -1
                     var targetH = 0
 
-                    var foundItem = rootHostLoader.item ? viewRoot.findNodeViewById(rootHostLoader.item, targetId) : null
+                    var foundItem = rootHostLoader.item ? viewRoot.findNodeViewById(rootHostLoader.item, targetIdStr) : null
                     if (foundItem) {
                         var pt = foundItem.mapToItem(pageContent, 0, 0)
                         targetY = pt.y
                         targetH = foundItem.height
-                    } else if (viewRoot.session && targetId > 0) {
-                        var geom = viewRoot.session.nodeGeometry(targetId)
+                    } else if (viewRoot.session && targetIdStr !== "" && targetIdStr !== "0") {
+                        var geom = viewRoot.session.nodeGeometry(targetIdStr)
                         if (geom && geom.found) {
                             var mapped = pageContent.mapFromItem(null, Number(geom.x), Number(geom.y))
                             targetY = mapped.y
@@ -337,7 +335,6 @@ Item {
                         } else if (anchor === "center") {
                             desiredY = targetY + (targetH - vpH) * 0.5
                         } else {
-                            // nearest
                             if (targetY < flick.contentY) {
                                 desiredY = targetY
                             } else if (targetY + targetH > flick.contentY + vpH) {
@@ -401,7 +398,7 @@ Item {
                     x: 24
                     y: 20
                     width: Math.max(200, parent.width - 48)
-                    sourceComponent: (viewRoot.session && viewRoot.currentRootId > 0)
+                    sourceComponent: (viewRoot.session && viewRoot.hasValidRoot)
                                      ? rootNodeComponent
                                      : emptyStateComponent
                     onLoaded: loadedGeneration = Number(viewRoot.currentGeneration)
@@ -440,7 +437,6 @@ Item {
         }
     }
 
-    // NavigationCoordinator sheet presentation (imperative open/close prevents Esc/backdrop bricking)
     Popup {
         id: navSheetPopup
         readonly property bool shouldOpen: Boolean(viewRoot.navSheet && viewRoot.navSheet.active)
@@ -502,7 +498,7 @@ Item {
                         width: parent.width
                         session: viewRoot.session
                         theme: viewRoot.theme
-                        nodeId: 0
+                        nodeId: ""
                         staticNodeData: viewRoot.navSheet.snapshot ? viewRoot.navSheet.snapshot : ({})
                         isFrozenSnapshot: true
                         parentOrientation: "vertical"
@@ -512,7 +508,6 @@ Item {
         }
     }
 
-    // NavigationCoordinator fullScreenCover presentation (imperative open/close prevents Esc/backdrop bricking)
     Popup {
         id: navCoverPopup
         readonly property bool shouldOpen: Boolean(viewRoot.navCover && viewRoot.navCover.active)
@@ -580,7 +575,7 @@ Item {
                         width: parent.width
                         session: viewRoot.session
                         theme: viewRoot.theme
-                        nodeId: 0
+                        nodeId: ""
                         staticNodeData: viewRoot.navCover.snapshot ? viewRoot.navCover.snapshot : ({})
                         isFrozenSnapshot: true
                         parentOrientation: "vertical"
@@ -602,7 +597,7 @@ Item {
         theme: viewRoot.theme
     }
 
-    // Debug-only DX overlays (never loaded in Release builds)
+    // Debug-only DX overlays (stripped completely in Release builds)
     Loader {
         anchors.fill: parent
         active: Boolean(viewRoot.engine && viewRoot.engine.debugDxEnabled)

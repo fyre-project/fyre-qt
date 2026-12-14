@@ -10,8 +10,28 @@ find_package(Qt6 6.5 REQUIRED COMPONENTS
 
 find_package(Qt6 6.5 QUIET COMPONENTS Widgets)
 
+# Debug-only QML resource library (linked ONLY in non-Release configs via generator expression)
+add_library(fyre_qt_debug_qml STATIC
+    src/fyre_debug_qml_init.cpp
+)
+qt_add_resources(fyre_qt_debug_qml "fyre_qt_debug_qml"
+    PREFIX "/qt/qml/Fyre/Qt"
+    BASE "qml"
+    OUTPUT_TARGETS _fyre_qt_debug_res_targets
+    FILES
+        qml/FyreDiagnosticsOverlay.qml
+        qml/FyreNodeHighlightOverlay.qml
+)
+target_compile_features(fyre_qt_debug_qml PRIVATE cxx_std_20)
+target_link_libraries(fyre_qt_debug_qml
+    PRIVATE
+        Qt6::Core
+        $<BUILD_INTERFACE:fyre_compile_options>
+)
+
 add_library(fyre_qt STATIC
     include/fyre/qt/fyre_qt.h
+    include/fyre/qt/fyre_qt_types.h
     include/fyre/qt/fyre_diagnostics.h
     include/fyre/qt/fyre_capabilities.h
     include/fyre/qt/fyre_element_registry.h
@@ -44,9 +64,15 @@ add_library(fyre_qt STATIC
 
 add_library(fyre::qt ALIAS fyre_qt)
 
+set_target_properties(fyre_qt PROPERTIES
+    EXPORT_NAME qt
+    VERSION ${PROJECT_VERSION}
+)
+
 qt_add_resources(fyre_qt "fyre_qt_qml"
     PREFIX "/qt/qml/Fyre/Qt"
     BASE "qml"
+    OUTPUT_TARGETS _fyre_qt_res_targets
     FILES
         qml/qmldir
         qml/FyreNodeTemplates.qml
@@ -57,28 +83,21 @@ qt_add_resources(fyre_qt "fyre_qt_qml"
         qml/FyreLifecycleOverlay.qml
 )
 
-if(NOT CMAKE_BUILD_TYPE STREQUAL "Release")
-    qt_add_resources(fyre_qt "fyre_qt_debug_qml"
-        PREFIX "/qt/qml/Fyre/Qt"
-        BASE "qml"
-        FILES
-            qml/FyreDiagnosticsOverlay.qml
-            qml/FyreNodeHighlightOverlay.qml
-    )
-    target_compile_definitions(fyre_qt PRIVATE FYRE_HAS_DEBUG_QML_RESOURCES=1)
-endif()
-
 target_include_directories(fyre_qt
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 
 target_compile_features(fyre_qt PUBLIC cxx_std_20)
 
+# Multi-config-safe Release debug stripping (NEVER rely on single-config CMAKE_BUILD_TYPE)
 target_compile_definitions(fyre_qt
     PUBLIC
         $<$<CONFIG:Release>:NDEBUG>
+        $<$<NOT:$<CONFIG:Release>>:FYRE_ENABLE_DEBUG_TOOLS=1>
+    PRIVATE
+        $<$<NOT:$<CONFIG:Release>>:FYRE_HAS_DEBUG_QML_RESOURCES=1>
 )
 
 target_link_libraries(fyre_qt
@@ -92,7 +111,8 @@ target_link_libraries(fyre_qt
         Qt6::Network
         Qt6::Svg
     PRIVATE
-        fyre_compile_options
+        $<$<NOT:$<CONFIG:Release>>:fyre_qt_debug_qml>
+        $<BUILD_INTERFACE:fyre_compile_options>
 )
 
 if(TARGET Qt6::Widgets)
@@ -100,11 +120,33 @@ if(TARGET Qt6::Widgets)
     target_compile_definitions(fyre_qt PRIVATE FYRE_HAS_QT_WIDGETS=1)
 endif()
 
+if(FYRE_QT_ENABLE_INSTALL)
+    install(TARGETS fyre_qt fyre_qt_debug_qml ${_fyre_qt_res_targets} ${_fyre_qt_debug_res_targets}
+        EXPORT fyre-qtTargets
+        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+        OBJECTS DESTINATION "${CMAKE_INSTALL_LIBDIR}/objects"
+        INCLUDES DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+    )
+    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/"
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+    )
+endif()
+
 if(BUILD_TESTING)
     find_package(Qt6 6.5 REQUIRED COMPONENTS Test)
 
     add_executable(fyre_qt_tests
         tests/fyre_qt_tests.cpp
+    )
+
+    qt_add_resources(fyre_qt_tests "fyre_qt_test_qml"
+        PREFIX "/fyre/test"
+        BASE "tests/qml"
+        FILES
+            tests/qml/BadgeCard.qml
+            tests/qml/BrokenView.qml
     )
 
     target_link_libraries(fyre_qt_tests
