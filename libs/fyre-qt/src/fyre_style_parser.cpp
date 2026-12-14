@@ -232,12 +232,15 @@ std::optional<QString> parseColor(QStringView raw) {
         return QStringLiteral("transparent");
     }
     if (lowered == QLatin1StringView("primary")) {
-        return QStringLiteral("#c0caf5");
+        return QStringLiteral("theme:primary");
     }
     if (lowered == QLatin1StringView("secondary")) {
-        return QStringLiteral("#9aa5ce");
+        return QStringLiteral("theme:secondary");
     }
-    if (lowered == QLatin1StringView("accent") || lowered == QLatin1StringView("blue")) {
+    if (lowered == QLatin1StringView("accent")) {
+        return QStringLiteral("theme:accent");
+    }
+    if (lowered == QLatin1StringView("blue")) {
         return QStringLiteral("#7aa2f7");
     }
     if (lowered == QLatin1StringView("green") || lowered == QLatin1StringView("mint")) {
@@ -1258,7 +1261,7 @@ bool applySingleModifier(
             }
         }
         style.eventHandlers.insert(QStringLiteral("onTapGesture"), evName);
-        style.eventHandlers.insert(QStringLiteral("onTapCount"), count);
+        style.eventHandlers.insert(QStringLiteral("onTapGestureCount"), count);
         return true;
     }
     if (norm == QLatin1StringView("onlongpressgesture")
@@ -1301,10 +1304,17 @@ bool applySingleModifier(
                 QStringLiteral("Expected $binding in %1(isPresented:).").arg(modName));
             return false;
         }
+        QString key = norm;
+        if (norm == QLatin1StringView("fullscreencover")) {
+            key = QStringLiteral("fullScreenCover");
+        }
         QVariantMap b;
+        b.insert(QStringLiteral("kind"), key);
         b.insert(QStringLiteral("attributeName"), *attrName);
         b.insert(QStringLiteral("eventName"), *attrName + QStringLiteral("Changed"));
-        if (!args.positional.isEmpty() && !args.positional.first().startsWith(u'$')) {
+        if (args.named.contains(QStringLiteral("title"))) {
+            b.insert(QStringLiteral("title"), unquote(args.named.value(QStringLiteral("title"))));
+        } else if (!args.positional.isEmpty() && !args.positional.first().startsWith(u'$')) {
             b.insert(QStringLiteral("title"), unquote(args.positional.first()));
         }
         if (args.named.contains(QStringLiteral("actions"))) {
@@ -1312,10 +1322,6 @@ bool applySingleModifier(
         }
         if (args.named.contains(QStringLiteral("content"))) {
             b.insert(QStringLiteral("contentSlot"), unquote(args.named.value(QStringLiteral("content"))));
-        }
-        QString key = norm;
-        if (norm == QLatin1StringView("fullscreencover")) {
-            key = QStringLiteral("fullScreenCover");
         }
         style.bindings.insert(key, b);
         return true;
@@ -1384,9 +1390,10 @@ QVariantMap FyreQtStyle::toVariantMap(const QString& resolvedFontFamilyOverride)
         {QStringLiteral("fontFamily"), effectiveFontFamily},
         {QStringLiteral("fontItalic"), fontItalic.value_or(false)},
         {QStringLiteral("fontMono"), fontMono.value_or(false)},
-        {QStringLiteral("underline"), underline.value_or(false)},
-        {QStringLiteral("strikethrough"), strikethrough.value_or(false)},
-        {QStringLiteral("lineLimit"), lineLimit},
+        {QStringLiteral("fontUnderline"), underline.value_or(false)},
+        {QStringLiteral("fontStrikethrough"), strikethrough.value_or(false)},
+        {QStringLiteral("hasLineLimit"), lineLimit > 0},
+        {QStringLiteral("lineLimit"), lineLimit > 0 ? lineLimit : 0},
         {QStringLiteral("hasKerning"), hasKerning},
         {QStringLiteral("kerning"), kerning},
         {QStringLiteral("resizable"), resizable.value_or(false)},

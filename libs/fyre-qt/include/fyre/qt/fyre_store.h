@@ -75,7 +75,9 @@ public:
     void shrinkIfNeeded();
 
     // Returns true if tree topology changed (ReplaceRoot, CreateNode/InsertChild, RemoveNode).
-    bool applyCommit(const fyre::bridge::RenderCommit& commit);
+    bool applyCommit(
+        const fyre::bridge::RenderCommit& commit,
+        QVector<fyre::bridge::NodeId>* outRemovedNodeIds = nullptr);
 
     // Records runtime view/event fault diagnostics tied to live store
     void appendRuntimeDiagnostic(const fyre::bridge::Diagnostic& diag);
@@ -127,7 +129,9 @@ public:
 
 private:
     void insertSubtreeIterative(const fyre::bridge::SubtreeNode& subtree, fyre::bridge::NodeId parentId);
-    void removeSubtreeIterative(fyre::bridge::NodeId nodeId);
+    void removeSubtreeIterative(
+        fyre::bridge::NodeId nodeId,
+        QVector<fyre::bridge::NodeId>* outRemovedNodeIds = nullptr);
     void sanitizeNodeAttributes(FyreNode& node, QVector<fyre::bridge::Diagnostic>& outDiagnostics) const;
     void revalidateLiveTreeDiagnostics();
     QString computeDisplayText(const FyreNode& node, const LifecycleContext& ctx) const;

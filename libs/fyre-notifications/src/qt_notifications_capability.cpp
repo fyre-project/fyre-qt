@@ -8,6 +8,9 @@
 
 #ifdef FYRE_HAS_QT_WIDGETS
 #include <QApplication>
+#include <QIcon>
+#include <QPixmap>
+#include <QPointer>
 #include <QSystemTrayIcon>
 #endif
 
@@ -21,6 +24,15 @@ namespace {
 
 class DefaultQtNotificationProvider final : public NotificationProvider {
 public:
+    ~DefaultQtNotificationProvider() override {
+#ifdef FYRE_HAS_QT_WIDGETS
+        if (!m_trayIcon.isNull()) {
+            m_trayIcon->hide();
+            m_trayIcon->deleteLater();
+        }
+#endif
+    }
+
     bool requestPermission() override {
         return true;
     }
@@ -57,9 +69,20 @@ public:
 #ifdef FYRE_HAS_QT_WIDGETS
         if (qobject_cast<QApplication*>(QCoreApplication::instance()) != nullptr
             && QSystemTrayIcon::isSystemTrayAvailable()) {
-            QSystemTrayIcon tray;
-            tray.show();
-            tray.showMessage(spec.title, spec.body);
+            if (m_trayIcon.isNull()) {
+                m_trayIcon = new QSystemTrayIcon(QCoreApplication::instance());
+                QIcon icon = QApplication::windowIcon();
+                if (icon.isNull()) {
+                    QPixmap px(16, 16);
+                    px.fill(Qt::transparent);
+                    icon = QIcon(px);
+                }
+                m_trayIcon->setIcon(icon);
+            }
+            if (!m_trayIcon->isVisible()) {
+                m_trayIcon->show();
+            }
+            m_trayIcon->showMessage(spec.title, spec.body);
             return true;
         }
 #endif
@@ -81,6 +104,9 @@ public:
 private:
     mutable QMutex m_mutex;
     QHash<QString, NotificationSpec> m_pending;
+#ifdef FYRE_HAS_QT_WIDGETS
+    QPointer<QSystemTrayIcon> m_trayIcon;
+#endif
 };
 
 } // namespace

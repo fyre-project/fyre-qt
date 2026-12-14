@@ -1,6 +1,7 @@
 find_package(Qt6 6.5 REQUIRED COMPONENTS
     Core
     Gui
+    Widgets
     Qml
     Quick
     QuickControls2
@@ -45,6 +46,7 @@ target_link_libraries(FyreQtShowcase
         fyre::bridge
         Qt6::Core
         Qt6::Gui
+        Qt6::Widgets
         Qt6::Qml
         Qt6::Quick
         Qt6::QuickControls2

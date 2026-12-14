@@ -6,8 +6,70 @@
 #include <QGuiApplication>
 #include <QQmlComponent>
 #include <QQmlEngine>
+#include <QQuickItem>
 #include <QQuickStyle>
+#include <QQuickWindow>
 #include <QTest>
+
+namespace {
+
+void collectTree(QObject* root, QList<QObject*>& out) {
+    if (root == nullptr) {
+        return;
+    }
+    out.append(root);
+    for (QObject* child : root->children()) {
+        collectTree(child, out);
+    }
+    if (auto* item = qobject_cast<QQuickItem*>(root)) {
+        for (QQuickItem* childItem : item->childItems()) {
+            if (!out.contains(childItem)) {
+                collectTree(childItem, out);
+            }
+        }
+    }
+}
+
+QQuickItem* findNodeViewByNodeId(QObject* root, qulonglong nodeId) {
+    QList<QObject*> all;
+    collectTree(root, all);
+    for (QObject* obj : all) {
+        auto* item = qobject_cast<QQuickItem*>(obj);
+        if (item == nullptr) {
+            continue;
+        }
+        const QVariant v = item->property("nodeId");
+        if (v.isValid() && v.toULongLong() == nodeId
+            && item->property("isFrozenSnapshot").isValid()) {
+            return item;
+        }
+    }
+    return nullptr;
+}
+
+QObject* findFirstByInherits(QObject* root, const char* className) {
+    QList<QObject*> all;
+    collectTree(root, all);
+    for (QObject* obj : all) {
+        if (obj->inherits(className)) {
+            return obj;
+        }
+    }
+    return nullptr;
+}
+
+QObject* findFirstByClassNameContains(QObject* root, const QString& needle) {
+    QList<QObject*> all;
+    collectTree(root, all);
+    for (QObject* obj : all) {
+        if (QString::fromLatin1(obj->metaObject()->className()).contains(needle)) {
+            return obj;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
 
 using namespace fyre::bridge;
 using namespace fyre::qt;
@@ -374,6 +436,316 @@ private slots:
 
         QVERIFY2(warnings.isEmpty(),
                  qPrintable(QStringLiteral("QML runtime warnings across 16 routes:\n") + warnings.join(u'\n')));
+    }
+
+    void testVmlVssJsonHighlighterZeroCorruptedSpans() {
+        ShowcaseController controller;
+
+        auto verifyCleanHtml = [](const QString& html, const QString& label) {
+            QVERIFY2(html.contains(QStringLiteral("<pre")), qPrintable(label));
+            QVERIFY2(!html.contains(QStringLiteral("<span <span")),
+                     qPrintable(QStringLiteral("Corrupted nested <span <span in %1").arg(label)));
+            QVERIFY2(!html.contains(QStringLiteral("style=<span")),
+                     qPrintable(QStringLiteral("Corrupted style=<span in %1").arg(label)));
+            QVERIFY2(!html.contains(QStringLiteral("style=\"<span")),
+                     qPrintable(QStringLiteral("Corrupted style=\"<span in %1").arg(label)));
+            QCOMPARE(html.count(QStringLiteral("<span ")), html.count(QStringLiteral("</span>")));
+        };
+
+        for (const auto& route : allShowcaseRoutes()) {
+            controller.selectRoute(route.path);
+            verifyCleanHtml(
+                controller.highlightSourceHtml(controller.currentVmlSource(), QStringLiteral("vml")),
+                QStringLiteral("vml:%1").arg(route.path));
+        }
+        verifyCleanHtml(
+            controller.highlightSourceHtml(controller.qtVssSource(), QStringLiteral("vss")),
+            QStringLiteral("vss:qt.vss"));
+        verifyCleanHtml(
+            controller.highlightSourceHtml(controller.tokensVssSource(), QStringLiteral("vss")),
+            QStringLiteral("vss:tokens.vss"));
+        verifyCleanHtml(
+            controller.highlightSourceHtml(controller.currentManifestJson(), QStringLiteral("json")),
+            QStringLiteral("json:manifest"));
+    }
+
+    void testMountedWindowFormsRadioExclusionAndResetWhileFocused() {
+        ShowcaseController controller;
+        controller.selectRoute(QStringLiteral("/forms"));
+
+        QQuickWindow win;
+        win.resize(980, 760);
+        QQmlEngine qmlEngine;
+        FyreEngine::registerQmlImageProvider(&qmlEngine);
+        QQmlComponent viewComp(&qmlEngine, QUrl(QStringLiteral("qrc:/qt/qml/Fyre/Qt/FyreView.qml")));
+        QVERIFY2(viewComp.isReady(), qPrintable(viewComp.errorString()));
+        std::unique_ptr<QObject> viewObj(viewComp.createWithInitialProperties({
+            {QStringLiteral("engine"), QVariant::fromValue(controller.engine())},
+            {QStringLiteral("session"), QVariant::fromValue(controller.session())},
+            {QStringLiteral("theme"), controller.theme()},
+            {QStringLiteral("width"), 980},
+            {QStringLiteral("height"), 760},
+        }));
+        auto* viewItem = qobject_cast<QQuickItem*>(viewObj.get());
+        QVERIFY(viewItem != nullptr);
+        viewItem->setParentItem(win.contentItem());
+        win.show();
+        QCoreApplication::processEvents();
+
+        auto findControl = [&](QStringView id, const QString& classNeedle) -> QObject* {
+            const FyreNode* n = controller.session()->store().findByElementId(id);
+            if (n == nullptr) return nullptr;
+            QQuickItem* nv = findNodeViewByNodeId(viewItem, static_cast<qulonglong>(n->id));
+            return nv ? findFirstByClassNameContains(nv, classNeedle) : nullptr;
+        };
+
+        QObject* radioTokyo = findControl(u"form-radio-tokyo", QStringLiteral("RadioButton"));
+        QObject* radioCat = findControl(u"form-radio-cat", QStringLiteral("RadioButton"));
+        QObject* radioNord = findControl(u"form-radio-nord", QStringLiteral("RadioButton"));
+        QObject* nameField = findControl(u"form-name", QStringLiteral("TextField"));
+        QObject* swLayer = findControl(u"form-layer-shell", QStringLiteral("Switch"));
+        QObject* cbRecon = findControl(u"form-reconnect", QStringLiteral("CheckBox"));
+        QObject* sliderOp = findControl(u"form-opacity", QStringLiteral("Slider"));
+        QObject* spinThr = findControl(u"form-threads", QStringLiteral("SpinBox"));
+        QVERIFY(radioTokyo && radioCat && radioNord && nameField && swLayer && cbRecon && sliderOp && spinThr);
+
+        // Initial state: Tokyo checked, others unchecked
+        QCOMPARE(radioTokyo->property("checked").toBool(), true);
+        QCOMPARE(radioCat->property("checked").toBool(), false);
+        QCOMPARE(radioNord->property("checked").toBool(), false);
+
+        auto clickQuickControl = [&](QObject* ctrlObj) {
+            auto* item = qobject_cast<QQuickItem*>(ctrlObj);
+            QVERIFY(item != nullptr);
+            const QPointF pt = item->mapToScene(QPointF(std::max(4.0, item->width() * 0.5),
+                                                        std::max(4.0, item->height() * 0.5)));
+            QTest::mouseClick(&win, Qt::LeftButton, Qt::NoModifier, pt.toPoint());
+            QCoreApplication::processEvents();
+        };
+
+        // Click Catppuccin via real mouseClick -> ONLY Catppuccin checked
+        clickQuickControl(radioCat);
+        QCOMPARE(radioTokyo->property("checked").toBool(), false);
+        QCOMPARE(radioCat->property("checked").toBool(), true);
+        QCOMPARE(radioNord->property("checked").toBool(), false);
+
+        // Click Nord via real mouseClick -> ONLY Nord checked
+        clickQuickControl(radioNord);
+        QCOMPARE(radioTokyo->property("checked").toBool(), false);
+        QCOMPARE(radioCat->property("checked").toBool(), false);
+        QCOMPARE(radioNord->property("checked").toBool(), true);
+
+        // Click Tokyo again -> verifies previous clicks did NOT permanently sever QML binding!
+        clickQuickControl(radioTokyo);
+        QCOMPARE(radioTokyo->property("checked").toBool(), true);
+        QCOMPARE(radioCat->property("checked").toBool(), false);
+        QCOMPARE(radioNord->property("checked").toBool(), false);
+
+        // Mutate every control including focused TextField, then trigger Reset Form
+        clickQuickControl(radioCat);
+        clickQuickControl(swLayer);
+        clickQuickControl(cbRecon);
+        QCOMPARE(swLayer->property("checked").toBool(), false);
+        QCOMPARE(cbRecon->property("checked").toBool(), false);
+        QVERIFY(controller.editControlById(u"form-opacity", QStringLiteral("number"), 75));
+        QVERIFY(controller.editControlById(u"form-threads", QStringLiteral("number"), 12));
+
+        auto* nameItem = qobject_cast<QQuickItem*>(nameField);
+        QVERIFY(nameItem != nullptr);
+        nameItem->forceActiveFocus();
+        nameField->setProperty("text", QStringLiteral("Custom Name"));
+        QMetaObject::invokeMethod(nameField, "textEdited");
+        QCoreApplication::processEvents();
+        QCOMPARE(nameField->property("text").toString(), QStringLiteral("Custom Name"));
+
+        // Reset Form while TextField is STILL focused!
+        QVERIFY(controller.activateElementById(u"form-reset"));
+        QCoreApplication::processEvents();
+
+        QCOMPARE(nameField->property("text").toString(), QStringLiteral("Ada Lovelace"));
+        QCOMPARE(swLayer->property("checked").toBool(), true);
+        QCOMPARE(cbRecon->property("checked").toBool(), true);
+        QCOMPARE(radioTokyo->property("checked").toBool(), true);
+        QCOMPARE(radioCat->property("checked").toBool(), false);
+        QCOMPARE(radioNord->property("checked").toBool(), false);
+        QCOMPARE(qRound(sliderOp->property("value").toDouble()), 92);
+        QCOMPARE(spinThr->property("value").toInt(), 4);
+    }
+
+    void testMountedWindowNavigationModalDismissAndReopen() {
+        ShowcaseController controller;
+        controller.selectRoute(QStringLiteral("/navigation"));
+
+        QQuickWindow win;
+        win.resize(980, 760);
+        QQmlEngine qmlEngine;
+        FyreEngine::registerQmlImageProvider(&qmlEngine);
+        QQmlComponent viewComp(&qmlEngine, QUrl(QStringLiteral("qrc:/qt/qml/Fyre/Qt/FyreView.qml")));
+        QVERIFY2(viewComp.isReady(), qPrintable(viewComp.errorString()));
+        std::unique_ptr<QObject> viewObj(viewComp.createWithInitialProperties({
+            {QStringLiteral("engine"), QVariant::fromValue(controller.engine())},
+            {QStringLiteral("session"), QVariant::fromValue(controller.session())},
+            {QStringLiteral("theme"), controller.theme()},
+            {QStringLiteral("width"), 980},
+            {QStringLiteral("height"), 760},
+        }));
+        auto* viewItem = qobject_cast<QQuickItem*>(viewObj.get());
+        QVERIFY(viewItem != nullptr);
+        viewItem->setParentItem(win.contentItem());
+        win.show();
+        QCoreApplication::processEvents();
+
+        const FyreNode* modalNode = controller.session()->store().findByElementId(u"nav-modal");
+        QVERIFY(modalNode != nullptr);
+        QQuickItem* modalNv = findNodeViewByNodeId(viewItem, static_cast<qulonglong>(modalNode->id));
+        QVERIFY(modalNv != nullptr);
+        QObject* popup = findFirstByInherits(modalNv, "QQuickPopup");
+        QVERIFY(popup != nullptr);
+
+        // Open -> Escape/close -> Reopen MUST succeed!
+        QVERIFY(controller.activateElementById(u"nav-open-modal"));
+        QCoreApplication::processEvents();
+        QTRY_VERIFY(popup->property("opened").toBool());
+
+        QVERIFY(QMetaObject::invokeMethod(popup, "close"));
+        QCoreApplication::processEvents();
+        QTRY_VERIFY(!popup->property("opened").toBool());
+        QCOMPARE(controller.session()->store().findByElementId(u"nav-modal")
+                     ->attributes.value(QStringLiteral("open")),
+                 QStringLiteral("false"));
+
+        QVERIFY(controller.activateElementById(u"nav-open-modal"));
+        QCoreApplication::processEvents();
+        QTRY_VERIFY(popup->property("opened").toBool());
+    }
+
+    void testMountedWindowLifecycle503DismissAndNoDuplicateButtons() {
+        ShowcaseController controller;
+        controller.selectRoute(QStringLiteral("/lifecycle"));
+
+        QQuickWindow win;
+        win.resize(980, 760);
+        QQmlEngine qmlEngine;
+        FyreEngine::registerQmlImageProvider(&qmlEngine);
+        QQmlComponent viewComp(&qmlEngine, QUrl(QStringLiteral("qrc:/qt/qml/Fyre/Qt/FyreView.qml")));
+        QVERIFY2(viewComp.isReady(), qPrintable(viewComp.errorString()));
+        std::unique_ptr<QObject> viewObj(viewComp.createWithInitialProperties({
+            {QStringLiteral("engine"), QVariant::fromValue(controller.engine())},
+            {QStringLiteral("session"), QVariant::fromValue(controller.session())},
+            {QStringLiteral("theme"), controller.theme()},
+            {QStringLiteral("width"), 980},
+            {QStringLiteral("height"), 760},
+        }));
+        auto* viewItem = qobject_cast<QQuickItem*>(viewObj.get());
+        QVERIFY(viewItem != nullptr);
+        viewItem->setParentItem(win.contentItem());
+        win.show();
+        QCoreApplication::processEvents();
+
+        // Trigger HTTP 503 -> overlay active, red error banner suppressed, no duplicate action buttons
+        QVERIFY(controller.activateElementById(u"lc-http-503"));
+        QCoreApplication::processEvents();
+        QVERIFY(controller.session()->lifecycleTemplateVariant().value(QStringLiteral("active")).toBool());
+        QVERIFY(!controller.session()->navigation()->errorBanner().value(QStringLiteral("active")).toBool());
+
+        QObject* overlayObj = findFirstByClassNameContains(viewItem, QStringLiteral("FyreLifecycleOverlay"));
+        QVERIFY(overlayObj != nullptr);
+        QCOMPARE(overlayObj->property("templateHasRetry").toBool(), true);
+        QCOMPARE(overlayObj->property("templateHasExit").toBool(), true);
+        QCOMPARE(overlayObj->property("showRetryButton").toBool(), false);
+        QCOMPARE(overlayObj->property("showDismissButton").toBool(), false);
+
+        // Dismiss exits 503 cleanly without looping back into 503!
+        controller.session()->triggerLifecycleAction(QStringLiteral("dismiss"));
+        QCoreApplication::processEvents();
+        QCOMPARE(controller.activeRoutePath(), QStringLiteral("/lifecycle"));
+        QCOMPARE(controller.session()->connectionState(), QStringLiteral("connected"));
+        QVERIFY(!controller.session()->lifecycleTemplateVariant().value(QStringLiteral("active")).toBool());
+    }
+
+    void testMountedWindowGraphicsShapesFillPickerStabilityAndControlsButtons() {
+        ShowcaseController controller;
+        controller.selectRoute(QStringLiteral("/graphics"));
+
+        // Verify all 4 filled shapes resolved hasFillColor=true and exact hex colors in QML style map!
+        QStringList resolvedFills;
+        for (const auto& pair : controller.session()->store().nodesById().asKeyValueRange()) {
+            const QVariantMap stMap = pair.second.resolvedStyle.toVariantMap();
+            if (stMap.value(QStringLiteral("hasFillColor")).toBool()) {
+                resolvedFills.append(stMap.value(QStringLiteral("fillColor")).toString());
+            }
+        }
+        QVERIFY(resolvedFills.contains(QStringLiteral("#7aa2f7")));
+        QVERIFY(resolvedFills.contains(QStringLiteral("#bb9af7")));
+        QVERIFY(resolvedFills.contains(QStringLiteral("#7dcfff")));
+        QVERIFY(resolvedFills.contains(QStringLiteral("#222b49")));
+
+        QQuickWindow win;
+        win.resize(1024, 760);
+        QQmlEngine qmlEngine;
+        FyreEngine::registerQmlImageProvider(&qmlEngine);
+        QQmlComponent viewComp(&qmlEngine, QUrl(QStringLiteral("qrc:/qt/qml/Fyre/Qt/FyreView.qml")));
+        QVERIFY2(viewComp.isReady(), qPrintable(viewComp.errorString()));
+        std::unique_ptr<QObject> viewObj(viewComp.createWithInitialProperties({
+            {QStringLiteral("engine"), QVariant::fromValue(controller.engine())},
+            {QStringLiteral("session"), QVariant::fromValue(controller.session())},
+            {QStringLiteral("theme"), controller.theme()},
+            {QStringLiteral("width"), 1024},
+            {QStringLiteral("height"), 760},
+        }));
+        auto* viewItem = qobject_cast<QQuickItem*>(viewObj.get());
+        QVERIFY(viewItem != nullptr);
+        viewItem->setParentItem(win.contentItem());
+        win.show();
+        QCoreApplication::processEvents();
+
+        // Exercise Picker, DatePicker, ColorPicker, Stepper on /graphics
+        const FyreNode* pickerNode = controller.session()->store().findByElementId(u"gfx-picker");
+        QVERIFY(pickerNode != nullptr);
+        QQuickItem* pickerNv = findNodeViewByNodeId(viewItem, static_cast<qulonglong>(pickerNode->id));
+        QVERIFY(pickerNv != nullptr);
+        QObject* combo = findFirstByClassNameContains(pickerNv, QStringLiteral("ComboBox"));
+        QVERIFY(combo != nullptr);
+        QCOMPARE(combo->property("currentText").toString(), QStringLiteral("Metal"));
+
+        QVERIFY(controller.editControlById(u"gfx-picker", QStringLiteral("text"), QStringLiteral("Vulkan")));
+        QCoreApplication::processEvents();
+        QCOMPARE(combo->property("currentText").toString(), QStringLiteral("Vulkan"));
+
+        // Unrelated dataVersion bump (Stepper/Date/Color) MUST NOT reset Picker back to index 0!
+        QVERIFY(controller.editControlById(u"gfx-stepper", QStringLiteral("number"), 8));
+        QVERIFY(controller.editControlById(u"gfx-date", QStringLiteral("text"), QStringLiteral("2027-01-15")));
+        QVERIFY(controller.editControlById(u"gfx-color", QStringLiteral("text"), QStringLiteral("#9ece6a")));
+        QCoreApplication::processEvents();
+        QCOMPARE(combo->property("currentText").toString(), QStringLiteral("Vulkan"));
+
+        const FyreNode* gfxEcho = controller.session()->store().findByElementId(u"gfx-controls-echo");
+        QVERIFY(gfxEcho != nullptr);
+        const QString gfxEchoText = controller.session()->store().serializeNode(gfxEcho->id)
+                                        .value(QStringLiteral("displayText")).toString();
+        QVERIFY(gfxEchoText.contains(QStringLiteral("renderer=Vulkan")));
+        QVERIFY(gfxEchoText.contains(QStringLiteral("date=2027-01-15")));
+        QVERIFY(gfxEchoText.contains(QStringLiteral("swatch=#9ece6a")));
+        QVERIFY(gfxEchoText.contains(QStringLiteral("workers=8")));
+
+        // Verify all 5 Button Variants on /controls dispatch Activate cleanly!
+        controller.selectRoute(QStringLiteral("/controls"));
+        QCoreApplication::processEvents();
+        QVERIFY(controller.activateElementById(u"ctrl-btn-primary"));
+        QVERIFY(controller.activateElementById(u"ctrl-btn-tonal"));
+        QVERIFY(controller.activateElementById(u"ctrl-btn-outlined"));
+        QVERIFY(controller.activateElementById(u"ctrl-btn-text"));
+        QVERIFY(controller.activateElementById(u"ctrl-btn-icon"));
+
+        const FyreNode* ctrlBadge = controller.session()->store().findByElementId(u"ctrl-btn-badge");
+        const FyreNode* ctrlStatus = controller.session()->store().findByElementId(u"ctrl-btn-status");
+        QVERIFY(ctrlBadge != nullptr && ctrlStatus != nullptr);
+        QCOMPARE(controller.session()->store().serializeNode(ctrlBadge->id)
+                     .value(QStringLiteral("displayText")).toString(),
+                 QStringLiteral("5 CLICKS"));
+        QVERIFY(controller.session()->store().serializeNode(ctrlStatus->id)
+                    .value(QStringLiteral("displayText")).toString()
+                    .contains(QStringLiteral("Icon Button")));
     }
 };
 

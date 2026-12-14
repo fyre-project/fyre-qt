@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fyre/bridge/engine_host.h"
+#include "fyre/bridge/geometry.h"
 #include "fyre/bridge/mock_host.h"
 #include "fyre/bridge/profile.h"
 #include "fyre/bridge/types.h"
@@ -27,6 +28,8 @@
 #include <functional>
 #include <memory>
 #include <optional>
+
+class QTimer;
 
 namespace fyre::qt {
 
@@ -76,7 +79,7 @@ public:
     [[nodiscard]] qulonglong rootNodeId() const;
     [[nodiscard]] quint64 rootGeneration() const { return m_rootGeneration; }
     [[nodiscard]] quint64 dataVersion() const { return m_dataVersion; }
-    [[nodiscard]] QVariantMap rootNodeVariant() const { return m_rootNodeVariant; }
+    [[nodiscard]] QVariantMap rootNodeVariant() const;
     [[nodiscard]] int nodeCount() const { return m_store.nodeCount(); }
     [[nodiscard]] int diagnosticCount() const { return static_cast<int>(m_store.diagnostics().size()); }
     [[nodiscard]] QVariantList diagnosticsVariant() const;
@@ -97,13 +100,17 @@ public:
     [[nodiscard]] qulonglong focusedNodeId() const;
     [[nodiscard]] QVariantMap latestScrollCommand() const { return m_latestScrollCommand; }
     [[nodiscard]] bool reducedMotion() const { return m_reducedMotion; }
-    [[nodiscard]] FyreImageLoader* imageLoader() const { return m_imageLoader; }
+    [[nodiscard]] FyreImageLoader* imageLoader() const { return m_imageLoader.data(); }
 
     [[nodiscard]] FyreStore& store() { return m_store; }
     [[nodiscard]] const FyreStore& store() const { return m_store; }
-    [[nodiscard]] FyreFontRegistry* fontRegistry() const { return m_fontRegistry; }
-    [[nodiscard]] fyre::bridge::FyreEngineHost* host() const { return m_host; }
+    [[nodiscard]] const fyre::bridge::GeometrySnapshot& geometry() const { return m_geometry; }
+    [[nodiscard]] fyre::bridge::GeometrySnapshot& geometry() { return m_geometry; }
+    [[nodiscard]] FyreFontRegistry* fontRegistry() const { return m_fontRegistry.data(); }
+    [[nodiscard]] fyre::bridge::FyreEngineHost* host() const { return m_host.data(); }
 
+    void setEnvironmentMonitor(FyreEnvironmentMonitor* envMonitor) { m_envMonitor = envMonitor; }
+    void setActiveTabFlag(bool active);
     void setLifecycleActionHandler(std::function<void(const QString&)> handler);
     void setReducedMotion(bool reduced);
     void setNetworkOffline(bool offline);
@@ -167,6 +174,8 @@ public:
         bool visible = true,
         double zIndex = 0.0,
         const QString& renderedText = {});
+    Q_INVOKABLE void removeNodeGeometry(qulonglong nodeId);
+    Q_INVOKABLE QVariantMap nodeGeometry(qulonglong nodeId) const;
     Q_INVOKABLE void reportScrollMetrics(
         qulonglong nodeId,
         double contentWidth,
@@ -192,6 +201,7 @@ signals:
     void focusChanged();
     void scrollCommandChanged();
     void environmentChanged();
+    void geometryUpdated();
     void accessibilityAnnouncement(qulonglong nodeId, const QString& message);
 
 private:
@@ -200,15 +210,20 @@ private:
     void handleHostDialogRequest(const fyre::bridge::DialogRequest& request);
     void handleHostDialogResponse(const fyre::bridge::DialogResponse& response);
     void handleHostConnectionState(fyre::bridge::ConnectionState state);
-    void rebuildCachedRootVariant();
+    void scheduleLayoutNotification();
     void updateActiveDialogFromHost();
     void updateLifecycleOverlay(const fyre::bridge::NavigationEvent& event);
 
     QPointer<fyre::bridge::FyreEngineHost> m_host;
     fyre::bridge::TabId m_tabId = fyre::bridge::kInvalidTabId;
-    FyreFontRegistry* m_fontRegistry = nullptr;
-    FyreImageLoader* m_imageLoader = nullptr;
+    QPointer<FyreFontRegistry> m_fontRegistry;
+    QPointer<FyreImageLoader> m_imageLoader;
+    QPointer<FyreEnvironmentMonitor> m_envMonitor;
     FyreStore m_store;
+    fyre::bridge::GeometrySnapshot m_geometry;
+    fyre::bridge::ViewportMetrics m_lastViewport;
+    bool m_isActiveTab = true;
+    QTimer* m_layoutNotifyTimer = nullptr;
     FyreNavigationCoordinator* m_navigation = nullptr;
     LifecycleContext m_lifecycleContext;
 
@@ -220,7 +235,6 @@ private:
     bool m_reducedMotion = false;
     bool m_networkOffline = false;
     double m_lastCommitMs = 0.0;
-    QVariantMap m_rootNodeVariant;
     QVariantMap m_lastCommittedSnapshot;
     QVariantMap m_activeDialog;
     QVariantList m_pendingDialogs;
@@ -282,7 +296,7 @@ public:
     [[nodiscard]] FyreDeepLinkRouter* deepLinkRouter() const { return m_deepLinkRouter; }
 
     // Multi-tab API
-    [[nodiscard]] FyreTabSession* activeSession() const { return m_activeSession; }
+    [[nodiscard]] FyreTabSession* activeSession() const { return m_activeSession.data(); }
     [[nodiscard]] int tabCount() const { return static_cast<int>(m_sessions.size()); }
     [[nodiscard]] QVector<fyre::bridge::TabId> openTabIds() const;
     Q_INVOKABLE FyreTabSession* openTab(const QString& initialUrl = {});
@@ -296,6 +310,7 @@ public:
     [[nodiscard]] QVariantMap theme() const { return paletteForTheme(m_theme).toVariantMap(); }
     [[nodiscard]] QVariantList availableThemes() const { return allOmarchyPalettesVariant(); }
     [[nodiscard]] QString acceptHeader() const;
+    [[nodiscard]] bool hasExplicitThemeOverride() const { return m_hasExplicitThemeOverride; }
     Q_INVOKABLE void setTheme(const QString& themeId);
     void setClientProfile(const fyre::bridge::ClientProfile& profile);
 
@@ -365,7 +380,7 @@ private:
     quint64 m_registryListenerToken = 0;
 
     FyreFontRegistry m_fontRegistry;
-    FyreImageLoader* m_imageLoader = nullptr;
+    QPointer<FyreImageLoader> m_imageLoader;
     FyreCapabilityRegistry m_capabilities;
     FyreNetworkMonitor* m_networkMonitor = nullptr;
     FyreEnvironmentMonitor* m_environmentMonitor = nullptr;
@@ -373,8 +388,9 @@ private:
     FyreDeepLinkRouter* m_deepLinkRouter = nullptr;
 
     QHash<fyre::bridge::TabId, FyreTabSession*> m_sessions;
-    FyreTabSession* m_activeSession = nullptr;
+    QPointer<FyreTabSession> m_activeSession;
     fyre::bridge::OmarchyTheme m_theme = fyre::bridge::OmarchyTheme::TokyoNight;
+    bool m_hasExplicitThemeOverride = false;
     bool m_started = false;
     bool m_shutdown = false;
     bool m_autoReloadOnReconnect = true;

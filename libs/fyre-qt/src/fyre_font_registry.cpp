@@ -7,6 +7,7 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPointer>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QUrl>
@@ -113,10 +114,10 @@ void FyreFontRegistry::writeFontToDiskCache(const QString& url, const QByteArray
 
 QByteArray FyreFontRegistry::readFontFromDiskCache(const QString& url) const {
     QFile f(cachedFilePathForUrl(url));
-    if (!f.exists() || !f.open(QIODevice::ReadOnly)) {
+    if (!f.exists() || f.size() > kMaxFontBytes || !f.open(QIODevice::ReadOnly)) {
         return {};
     }
-    return f.readAll();
+    return f.read(kMaxFontBytes);
 }
 
 int FyreFontRegistry::parseWeightString(const QString& raw) {
@@ -149,7 +150,7 @@ bool FyreFontRegistry::registerFontBytes(
     const QString& style,
     const QString& sourceUrl) {
     const QString alias = familyAlias.trimmed();
-    if (alias.isEmpty() || fontBytes.isEmpty()) {
+    if (alias.isEmpty() || fontBytes.isEmpty() || static_cast<qint64>(fontBytes.size()) > kMaxFontBytes) {
         return false;
     }
 
@@ -188,10 +189,10 @@ bool FyreFontRegistry::registerFontFile(
         normalizedPath = QUrl(normalizedPath).toLocalFile();
     }
     QFile file(normalizedPath);
-    if (!file.open(QIODevice::ReadOnly)) {
+    if (file.size() > kMaxFontBytes || !file.open(QIODevice::ReadOnly)) {
         return false;
     }
-    return registerFontBytes(familyAlias, file.readAll(), weight, style, filePath);
+    return registerFontBytes(familyAlias, file.read(kMaxFontBytes), weight, style, filePath);
 }
 
 bool FyreFontRegistry::registerFamilyAlias(
@@ -237,21 +238,32 @@ void FyreFontRegistry::fetchRemoteFont(
         }
     }
 
-    auto onComplete = [this, family, url, weight, style, sourceNodeId](
+    QPointer<FyreFontRegistry> self(this);
+    auto onComplete = [self, family, url, weight, style, sourceNodeId](
                           const QByteArray& bytes,
                           const QString& error) {
+        if (!self) {
+            return;
+        }
         if (!error.isEmpty() || bytes.isEmpty()) {
-            emit fontLoadFailed(
+            emit self->fontLoadFailed(
                 family,
                 error.isEmpty() ? QStringLiteral("Empty font response") : error,
                 static_cast<qulonglong>(sourceNodeId));
             return;
         }
-        if (registerFontBytes(family, bytes, weight, style, url)) {
-            writeFontToDiskCache(url, bytes);
-            emit fontLoaded(family, static_cast<qulonglong>(sourceNodeId));
+        if (static_cast<qint64>(bytes.size()) > kMaxFontBytes) {
+            emit self->fontLoadFailed(
+                family,
+                QStringLiteral("Remote font exceeds 8 MiB size cap"),
+                static_cast<qulonglong>(sourceNodeId));
+            return;
+        }
+        if (self->registerFontBytes(family, bytes, weight, style, url)) {
+            self->writeFontToDiskCache(url, bytes);
+            emit self->fontLoaded(family, static_cast<qulonglong>(sourceNodeId));
         } else {
-            emit fontLoadFailed(
+            emit self->fontLoadFailed(
                 family,
                 QStringLiteral("Failed to load font binary into QFontDatabase"),
                 static_cast<qulonglong>(sourceNodeId));
@@ -273,15 +285,27 @@ void FyreFontRegistry::fetchRemoteFont(
     }
 
     QNetworkRequest req(parsedUrl);
+    req.setTransferTimeout(kTransferTimeoutMs);
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
     QNetworkReply* reply = m_nam->get(req);
-    connect(reply, &QNetworkReply::finished, this, [reply, onComplete = std::move(onComplete)]() mutable {
+    auto oversized = std::make_shared<bool>(false);
+    connect(reply, &QNetworkReply::downloadProgress, this, [reply, oversized](qint64 received, qint64 total) {
+        if (received > kMaxFontBytes || (total > 0 && total > kMaxFontBytes)) {
+            *oversized = true;
+            reply->abort();
+        }
+    });
+    connect(reply, &QNetworkReply::finished, this, [reply, oversized, onComplete = std::move(onComplete)]() mutable {
         reply->deleteLater();
+        if (*oversized) {
+            onComplete({}, QStringLiteral("Remote font exceeds 8 MiB size cap"));
+            return;
+        }
         if (reply->error() != QNetworkReply::NoError) {
             onComplete({}, reply->errorString());
             return;
         }
-        onComplete(reply->readAll(), {});
+        onComplete(reply->read(kMaxFontBytes + 1), {});
     });
 }
 
@@ -328,12 +352,25 @@ bool FyreFontRegistry::registerFromDescriptor(
     }
 
     if (src.startsWith(QLatin1StringView("file://"), Qt::CaseInsensitive)
-        || src.startsWith(u'/')
+        || src.startsWith(u'/')) {
+        emit fontLoadFailed(
+            family,
+            QStringLiteral("Blocked unsafe local filesystem font URL '%1'").arg(src),
+            static_cast<qulonglong>(sourceNodeId));
+        return false;
+    }
+
+    if (src.startsWith(QLatin1StringView("qrc:/"), Qt::CaseInsensitive)
         || src.startsWith(QLatin1StringView(":/"))) {
-        if (registerFontFile(family, src, weight, style)) {
+        const QString resPath = src.startsWith(QLatin1StringView("qrc:/"), Qt::CaseInsensitive)
+            ? src.mid(3)
+            : src;
+        if (registerFontFile(family, resPath, weight, style)) {
             emit fontLoaded(family, static_cast<qulonglong>(sourceNodeId));
             return true;
         }
+        emit fontLoadFailed(family, QStringLiteral("Failed to load resource font"), static_cast<qulonglong>(sourceNodeId));
+        return false;
     }
 
     if (src.startsWith(QLatin1StringView("system://"), Qt::CaseInsensitive)) {

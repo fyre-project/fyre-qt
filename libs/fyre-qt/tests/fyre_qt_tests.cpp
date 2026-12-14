@@ -1,6 +1,7 @@
 #include "fyre/qt/fyre_qt.h"
 
 #include <QBuffer>
+#include <QColor>
 #include <QDir>
 #include <QFile>
 #include <QFontDatabase>
@@ -12,9 +13,60 @@
 #include <QQmlEngine>
 #include <QQuickItem>
 #include <QQuickStyle>
+#include <QQuickWindow>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
+
+namespace {
+
+void collectObjectsRecursive(QObject* root, QList<QObject*>& out) {
+    if (root == nullptr) {
+        return;
+    }
+    out.append(root);
+    for (QObject* child : root->children()) {
+        collectObjectsRecursive(child, out);
+    }
+    if (auto* item = qobject_cast<QQuickItem*>(root)) {
+        for (QQuickItem* childItem : item->childItems()) {
+            if (!out.contains(childItem)) {
+                collectObjectsRecursive(childItem, out);
+            }
+        }
+    }
+}
+
+QList<QObject*> findObjectsByInherits(QObject* root, const char* className) {
+    QList<QObject*> all;
+    collectObjectsRecursive(root, all);
+    QList<QObject*> matched;
+    for (QObject* obj : all) {
+        if (obj->inherits(className)) {
+            matched.append(obj);
+        }
+    }
+    return matched;
+}
+
+QQuickItem* findNodeViewItem(QObject* root, qulonglong targetNodeId) {
+    QList<QObject*> all;
+    collectObjectsRecursive(root, all);
+    for (QObject* obj : all) {
+        auto* item = qobject_cast<QQuickItem*>(obj);
+        if (item == nullptr) {
+            continue;
+        }
+        const QVariant v = item->property("nodeId");
+        if (v.isValid() && v.toULongLong() == targetNodeId
+            && item->property("isFrozenSnapshot").isValid()) {
+            return item;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
 
 using namespace fyre::bridge;
 using namespace fyre::qt;
@@ -1179,6 +1231,332 @@ private slots:
 
         QVERIFY2(warnings.isEmpty(),
                  qPrintable(QStringLiteral("Unexpected QML warnings in parity controls:\n") + warnings.join(u'\n')));
+    }
+
+    void testAllKeyAlignmentsAndSemanticLightContrast() {
+        // 1. Shape fill, Text underline/strikethrough/lineLimit, onTapGestureCount, $binding keys
+        QVector<Diagnostic> shapeDiags;
+        const FyreQtStyle shapeStyle = FyreQtStyleParser::resolveStyleString(
+            u"fill('#7aa2f7'); stroke('#bb9af7', lineWidth: 2);", 1, &shapeDiags, ElementModifierCategory::Shape);
+        QVERIFY(shapeDiags.isEmpty());
+        const QVariantMap shapeMap = shapeStyle.toVariantMap();
+        QCOMPARE(shapeMap.value(QStringLiteral("hasFillColor")).toBool(), true);
+        QCOMPARE(shapeMap.value(QStringLiteral("fillColor")).toString(), QStringLiteral("#7aa2f7"));
+
+        QVector<Diagnostic> textDiags;
+        const FyreQtStyle textStyle = FyreQtStyleParser::resolveStyleString(
+            u"underline(true); strikethrough(true); lineLimit(2); color(primary);", 2, &textDiags, ElementModifierCategory::Text);
+        QVERIFY(textDiags.isEmpty());
+        const QVariantMap textMap = textStyle.toVariantMap();
+        QCOMPARE(textMap.value(QStringLiteral("fontUnderline")).toBool(), true);
+        QCOMPARE(textMap.value(QStringLiteral("fontStrikethrough")).toBool(), true);
+        QCOMPARE(textMap.value(QStringLiteral("hasLineLimit")).toBool(), true);
+        QCOMPARE(textMap.value(QStringLiteral("lineLimit")).toInt(), 2);
+        QCOMPARE(textMap.value(QStringLiteral("color")).toString(), QStringLiteral("theme:primary"));
+
+        QVector<Diagnostic> bindDiags;
+        const FyreQtStyle bindStyle = FyreQtStyleParser::resolveStyleString(
+            u"sheet(isPresented: $openSheet, title: 'Settings'); onTapGesture(count: 2, action: 'dbl');", 3, &bindDiags);
+        QVERIFY(bindDiags.isEmpty());
+        const QVariantMap bindMap = bindStyle.toVariantMap();
+        const QVariantMap evMap = bindMap.value(QStringLiteral("events")).toMap();
+        QCOMPARE(evMap.value(QStringLiteral("onTapGestureCount")).toInt(), 2);
+        const QVariantMap sheetBind = bindMap.value(QStringLiteral("bindings")).toMap().value(QStringLiteral("sheet")).toMap();
+        QCOMPARE(sheetBind.value(QStringLiteral("kind")).toString(), QStringLiteral("sheet"));
+        QCOMPARE(sheetBind.value(QStringLiteral("attributeName")).toString(), QStringLiteral("openSheet"));
+        QCOMPARE(sheetBind.value(QStringLiteral("eventName")).toString(), QStringLiteral("openSheetChanged"));
+        QCOMPARE(sheetBind.value(QStringLiteral("title")).toString(), QStringLiteral("Settings"));
+
+        // 2. Semantic color(primary) adapts to System Light vs Tokyo Night in a real QQuickWindow
+        FyreEngine engine;
+        engine.localMockHost()->registerStaticRoute(
+            QStringLiteral("/contrast"),
+            QStringLiteral("<!doctype qt+vml><vml><body><Text id=\"sem-txt\" style=\"color(primary);\">Contrast</Text></body></vml>"));
+        engine.setTheme(QStringLiteral("system-light"));
+        FyreTabSession* tab = engine.openTab(QStringLiteral("/contrast"));
+        const FyreNode* txtNode = tab->store().findByElementId(u"sem-txt");
+        QVERIFY(txtNode != nullptr);
+
+        QQuickWindow win;
+        win.resize(640, 480);
+        QQmlEngine qmlEngine;
+        FyreEngine::registerQmlImageProvider(&qmlEngine);
+        QQmlComponent viewComp(&qmlEngine, QUrl(QStringLiteral("qrc:/qt/qml/Fyre/Qt/FyreView.qml")));
+        QVERIFY2(viewComp.isReady(), qPrintable(viewComp.errorString()));
+        std::unique_ptr<QObject> viewObj(viewComp.createWithInitialProperties({
+            {QStringLiteral("engine"), QVariant::fromValue(&engine)},
+            {QStringLiteral("session"), QVariant::fromValue(tab)},
+            {QStringLiteral("theme"), engine.theme()},
+            {QStringLiteral("width"), 640},
+            {QStringLiteral("height"), 480},
+        }));
+        auto* viewItem = qobject_cast<QQuickItem*>(viewObj.get());
+        QVERIFY(viewItem != nullptr);
+        viewItem->setParentItem(win.contentItem());
+        win.show();
+        QCoreApplication::processEvents();
+
+        QQuickItem* nv = findNodeViewItem(viewItem, static_cast<qulonglong>(txtNode->id));
+        QVERIFY(nv != nullptr);
+        const QList<QObject*> textItems = findObjectsByInherits(nv, "QQuickText");
+        QVERIFY(!textItems.isEmpty());
+        QObject* txtItem = textItems.first();
+        const QColor lightColor = txtItem->property("color").value<QColor>();
+        QVERIFY2(lightColor.isValid() && lightColor.lightnessF() < 0.3,
+                 qPrintable(QStringLiteral("Expected dark primary text on System Light, got %1").arg(lightColor.name())));
+
+        engine.setTheme(QStringLiteral("tokyo-night"));
+        viewItem->setProperty("theme", engine.theme());
+        QCoreApplication::processEvents();
+        const QColor darkColor = txtItem->property("color").value<QColor>();
+        QVERIFY2(darkColor.isValid() && darkColor.lightnessF() > 0.7,
+                 qPrintable(QStringLiteral("Expected light primary text on Tokyo Night, got %1").arg(darkColor.name())));
+    }
+
+    void testMountedWindowBindingSheetNavSheetAndGoBackStack() {
+        FyreEngine engine;
+        QVector<InputEvent> events;
+        engine.host()->setInputHandler([&](const InputEvent& ev) {
+            events.append(ev);
+        });
+
+        engine.localMockHost()->registerStaticRoute(
+            QStringLiteral("/page1"),
+            QStringLiteral(
+                "<!doctype qt+vml><vml><body>"
+                "<ColumnLayout>"
+                "  <Card id=\"host-card\" openSheet=\"false\" style=\"sheet(isPresented: $openSheet, title: 'Live Sheet');\">"
+                "    <Text>Main View</Text>"
+                "    <Text template=\"content\">Bound Sheet Body</Text>"
+                "  </Card>"
+                "</ColumnLayout>"
+                "</body></vml>"));
+        engine.localMockHost()->registerStaticRoute(
+            QStringLiteral("/page2"),
+            QStringLiteral("<!doctype qt+vml><vml><body><Text>Page Two</Text></body></vml>"));
+
+        FyreTabSession* tab = engine.openTab(QStringLiteral("/page1"));
+        const FyreNode* card = tab->store().findByElementId(u"host-card");
+        QVERIFY(card != nullptr);
+
+        QQuickWindow win;
+        win.resize(800, 600);
+        QQmlEngine qmlEngine;
+        FyreEngine::registerQmlImageProvider(&qmlEngine);
+        QQmlComponent viewComp(&qmlEngine, QUrl(QStringLiteral("qrc:/qt/qml/Fyre/Qt/FyreView.qml")));
+        QVERIFY2(viewComp.isReady(), qPrintable(viewComp.errorString()));
+        std::unique_ptr<QObject> viewObj(viewComp.createWithInitialProperties({
+            {QStringLiteral("engine"), QVariant::fromValue(&engine)},
+            {QStringLiteral("session"), QVariant::fromValue(tab)},
+            {QStringLiteral("theme"), engine.theme()},
+            {QStringLiteral("width"), 800},
+            {QStringLiteral("height"), 600},
+        }));
+        auto* viewItem = qobject_cast<QQuickItem*>(viewObj.get());
+        QVERIFY(viewItem != nullptr);
+        viewItem->setParentItem(win.contentItem());
+        win.show();
+        QCoreApplication::processEvents();
+
+        // 1. $binding sheet opens when attribute flips to "true", closes via close(), and REOPENS cleanly!
+        (void)engine.localMockHost()->emitOps(
+            static_cast<TabId>(tab->tabId()),
+            {RenderOp::setAttribute(card->id, QStringLiteral("openSheet"), QStringLiteral("true"))});
+        QCoreApplication::processEvents();
+
+        QQuickItem* nv = findNodeViewItem(viewItem, static_cast<qulonglong>(card->id));
+        QVERIFY(nv != nullptr);
+        const QList<QObject*> popups = findObjectsByInherits(nv, "QQuickPopup");
+        QVERIFY(!popups.isEmpty());
+        QObject* sheetPopup = popups.first();
+        QTRY_VERIFY(sheetPopup->property("opened").toBool());
+
+        // Simulate Escape / backdrop dismiss
+        QVERIFY(QMetaObject::invokeMethod(sheetPopup, "close"));
+        QCoreApplication::processEvents();
+        QTRY_VERIFY(!sheetPopup->property("opened").toBool());
+
+        // Verify AttributeMutation(openSheet="false") was dispatched
+        bool sawDismissMutation = false;
+        for (const auto& ev : events) {
+            if (ev.kind == InputEvent::Kind::AttributeMutation
+                && ev.attributeName == QLatin1StringView("openSheet")
+                && ev.attributeValue == std::optional<QString>(QStringLiteral("false"))) {
+                sawDismissMutation = true;
+            }
+        }
+        QVERIFY(sawDismissMutation);
+
+        // Reflect server setting openSheet=false then re-opening openSheet=true
+        (void)engine.localMockHost()->emitOps(
+            static_cast<TabId>(tab->tabId()),
+            {RenderOp::setAttribute(card->id, QStringLiteral("openSheet"), QStringLiteral("false"))});
+        QCoreApplication::processEvents();
+        (void)engine.localMockHost()->emitOps(
+            static_cast<TabId>(tab->tabId()),
+            {RenderOp::setAttribute(card->id, QStringLiteral("openSheet"), QStringLiteral("true"))});
+        QCoreApplication::processEvents();
+        QTRY_VERIFY(sheetPopup->property("opened").toBool());
+
+        // Close sheet cleanly before testing NavigationCoordinator sheet
+        (void)engine.localMockHost()->emitOps(
+            static_cast<TabId>(tab->tabId()),
+            {RenderOp::setAttribute(card->id, QStringLiteral("openSheet"), QStringLiteral("false"))});
+        QCoreApplication::processEvents();
+
+        // 2. NavigationCoordinator Sheet renders real snapshot content via "snapshot" key
+        NavigationEvent sheetEv;
+        sheetEv.tabId = static_cast<TabId>(tab->tabId());
+        sheetEv.kind = NavigationEventKind::Committed;
+        sheetEv.path = QStringLiteral("/sheet-detail");
+        sheetEv.title = QStringLiteral("Nav Sheet");
+        sheetEv.presentationHint = PresentationHint::Sheet;
+        tab->navigation()->applyNavigationEvent(sheetEv, {}, tab->store().createFrozenSnapshot());
+        QVERIFY(tab->navigation()->activeSheet().contains(QStringLiteral("snapshot")));
+        QVERIFY(!tab->navigation()->activeSheet().value(QStringLiteral("snapshot")).toMap().isEmpty());
+        QCoreApplication::processEvents();
+
+        tab->navigation()->dismissSheet();
+        QCoreApplication::processEvents();
+
+        // 3. goBack() decrements NavigationCoordinator stackDepth cleanly
+        const int depth1 = tab->navigation()->stackDepth();
+        tab->navigate(QStringLiteral("/page2"));
+        QCOMPARE(tab->navigation()->stackDepth(), depth1 + 1);
+        tab->goBack();
+        QCOMPARE(tab->navigation()->stackDepth(), depth1);
+    }
+
+    void testIncrementalChildModelPreservesSiblingDelegates() {
+        FyreEngine engine;
+        engine.localMockHost()->registerStaticRoute(
+            QStringLiteral("/inc"),
+            QStringLiteral(
+                "<!doctype qt+vml><vml><body>"
+                "<ColumnLayout id=\"box\">"
+                "  <Text id=\"t1\">First</Text>"
+                "  <Text id=\"t2\">Second</Text>"
+                "</ColumnLayout>"
+                "</body></vml>"));
+
+        FyreTabSession* tab = engine.openTab(QStringLiteral("/inc"));
+        const FyreNode* box = tab->store().findByElementId(u"box");
+        const FyreNode* t1 = tab->store().findByElementId(u"t1");
+        const FyreNode* t2 = tab->store().findByElementId(u"t2");
+        QVERIFY(box != nullptr && t1 != nullptr && t2 != nullptr);
+
+        QQuickWindow win;
+        win.resize(640, 480);
+        QQmlEngine qmlEngine;
+        FyreEngine::registerQmlImageProvider(&qmlEngine);
+        QQmlComponent viewComp(&qmlEngine, QUrl(QStringLiteral("qrc:/qt/qml/Fyre/Qt/FyreView.qml")));
+        QVERIFY2(viewComp.isReady(), qPrintable(viewComp.errorString()));
+        std::unique_ptr<QObject> viewObj(viewComp.createWithInitialProperties({
+            {QStringLiteral("engine"), QVariant::fromValue(&engine)},
+            {QStringLiteral("session"), QVariant::fromValue(tab)},
+            {QStringLiteral("theme"), engine.theme()},
+            {QStringLiteral("width"), 640},
+            {QStringLiteral("height"), 480},
+        }));
+        auto* viewItem = qobject_cast<QQuickItem*>(viewObj.get());
+        QVERIFY(viewItem != nullptr);
+        viewItem->setParentItem(win.contentItem());
+        win.show();
+        QCoreApplication::processEvents();
+
+        QQuickItem* t1Before = findNodeViewItem(viewItem, static_cast<qulonglong>(t1->id));
+        QVERIFY(t1Before != nullptr);
+
+        // Insert a 3rd sibling and remove t2 — t1's delegate pointer MUST be preserved!
+        SubtreeNode t3;
+        t3.id = 9001;
+        t3.kind = NodeKind::Element;
+        t3.tag = QStringLiteral("Text");
+        t3.attributes.insert(QStringLiteral("id"), QStringLiteral("t3"));
+        t3.attributes.insert(QStringLiteral("text"), QStringLiteral("Third"));
+
+        (void)engine.localMockHost()->emitOps(
+            static_cast<TabId>(tab->tabId()),
+            {RenderOp::insertChild(box->id, t3)});
+        QCoreApplication::processEvents();
+
+        QQuickItem* t1AfterInsert = findNodeViewItem(viewItem, static_cast<qulonglong>(t1->id));
+        QCOMPARE(t1AfterInsert, t1Before);
+        QVERIFY(findNodeViewItem(viewItem, 9001ULL) != nullptr);
+
+        (void)engine.localMockHost()->emitOps(
+            static_cast<TabId>(tab->tabId()),
+            {RenderOp::removeNode(t2->id)});
+        QCoreApplication::processEvents();
+
+        QQuickItem* t1AfterRemove = findNodeViewItem(viewItem, static_cast<qulonglong>(t1->id));
+        QCOMPARE(t1AfterRemove, t1Before);
+    }
+
+    void testWindowResizePreservesThemeGeometryResetAndSecurityGuards() {
+        FyreEngine engine;
+        engine.localMockHost()->registerStaticRoute(
+            QStringLiteral("/geo-a"),
+            QStringLiteral("<!doctype qt+vml><vml><body><ColumnLayout id=\"gbox\"><Text id=\"g1\">A</Text><Text id=\"g2\">B</Text></ColumnLayout></body></vml>"));
+        engine.localMockHost()->registerStaticRoute(
+            QStringLiteral("/geo-b"),
+            QStringLiteral("<!doctype qt+vml><vml><body><Text id=\"g3\">C</Text></body></vml>"));
+
+        // 1. User theme override must NOT be clobbered on window resize and emits 0 themeChanged signals
+        engine.setTheme(QStringLiteral("system-light"));
+        QCOMPARE(engine.themeId(), QStringLiteral("system-light"));
+        QQuickWindow win;
+        win.resize(1000, 700);
+        engine.environmentMonitor()->attachWindow(&win);
+        win.show();
+        QCoreApplication::processEvents();
+
+        QSignalSpy themeSpy(&engine, &FyreEngine::themeChanged);
+        win.resize(1280, 820);
+        QCoreApplication::processEvents();
+        win.resize(960, 640);
+        QCoreApplication::processEvents();
+        QCOMPARE(engine.themeId(), QStringLiteral("system-light"));
+        QCOMPARE(themeSpy.count(), 0);
+
+        // 2. GeometrySnapshot removes unmounted nodes and resets on route ReplaceRoot
+        FyreTabSession* tab = engine.openTab(QStringLiteral("/geo-a"));
+        const FyreNode* g1 = tab->store().findByElementId(u"g1");
+        const FyreNode* g2 = tab->store().findByElementId(u"g2");
+        QVERIFY(g1 != nullptr && g2 != nullptr);
+        tab->reportNodeGeometry(g1->id, 10, 20, 100, 30, true, 1.0, QStringLiteral("A"));
+        tab->reportNodeGeometry(g2->id, 10, 60, 100, 30, true, 1.0, QStringLiteral("B"));
+        QVERIFY(tab->nodeGeometry(g1->id).value(QStringLiteral("found")).toBool());
+
+        (void)engine.localMockHost()->emitOps(
+            static_cast<TabId>(tab->tabId()),
+            {RenderOp::removeNode(g2->id)});
+        QVERIFY(!tab->nodeGeometry(g2->id).value(QStringLiteral("found")).toBool());
+        QVERIFY(tab->nodeGeometry(g1->id).value(QStringLiteral("found")).toBool());
+
+        tab->navigate(QStringLiteral("/geo-b"));
+        QVERIFY(!tab->nodeGeometry(g1->id).value(QStringLiteral("found")).toBool());
+
+        // 3. file:// security parity on ImageLoader & FontRegistry + dangling-free FyreAsyncImageProvider
+        std::unique_ptr<FyreAsyncImageProvider> provider;
+        {
+            FyreImageLoader loader(4, 1024 * 1024);
+            loader.requestLoad(QStringLiteral("file:///etc/passwd"));
+            QCOMPARE(loader.phaseForUrl(QStringLiteral("file:///etc/passwd")), QStringLiteral("failure"));
+            provider = std::make_unique<FyreAsyncImageProvider>(&loader);
+        }
+        // loader is now destroyed — requesting an image must safely return null QImage (zero UAF!)
+        QSize sz;
+        const QImage afterDestroy = provider->requestImage(QStringLiteral("https%3A%2F%2Fexample.com%2Fa.png"), &sz, QSize());
+        QVERIFY(afterDestroy.isNull());
+
+        FyreFontRegistry fontReg;
+        FontFaceDescriptor localFileFont;
+        localFileFont.family = QStringLiteral("BlockedFont");
+        localFileFont.src = QStringLiteral("file:///System/Library/Fonts/Supplemental/Arial.ttf");
+        QVERIFY(!fontReg.registerFromDescriptor(localFileFont));
+        localFileFont.src = QStringLiteral("/System/Library/Fonts/Supplemental/Arial.ttf");
+        QVERIFY(!fontReg.registerFromDescriptor(localFileFont));
     }
 };
 

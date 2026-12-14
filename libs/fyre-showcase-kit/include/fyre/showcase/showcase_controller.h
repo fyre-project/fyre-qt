@@ -111,6 +111,8 @@ private:
     void syncAnimationNodes();
     void syncResiliencyFeed();
     void syncDesktopNativeRoute();
+    void syncGraphicsControls();
+    void syncControlsButtons();
 
     std::unique_ptr<fyre::bridge::LocalVmlMockHost> m_host;
     std::unique_ptr<fyre::qt::FyreEngine> m_engine;
@@ -151,6 +153,13 @@ private:
 
     bool m_navModalOpen = false;
     QString m_controlsDialogResult = QStringLiteral("No dialog triggered yet.");
+    int m_controlsBtnClicks = 0;
+    QString m_controlsLastBtn;
+
+    QString m_gfxRenderer = QStringLiteral("Metal");
+    QString m_gfxDate = QStringLiteral("2026-12-13");
+    QString m_gfxColor = QStringLiteral("#7aa2f7");
+    int m_gfxWorkers = 4;
 
     fyre::bridge::NodeId m_nextDynamicNodeId = 50000;
     QVector<fyre::bridge::NodeId> m_injectedFaultIds;

@@ -108,7 +108,7 @@ void FyreNavigationCoordinator::applyNavigationEvent(
             {QStringLiteral("url"), event.path},
             {QStringLiteral("title"), event.title.isEmpty() ? event.path : event.title},
             {QStringLiteral("entryKey"), key},
-            {QStringLiteral("root"), newRootSnapshot},
+            {QStringLiteral("snapshot"), newRootSnapshot},
         };
         emit presentationChanged();
         return;
@@ -120,7 +120,7 @@ void FyreNavigationCoordinator::applyNavigationEvent(
             {QStringLiteral("url"), event.path},
             {QStringLiteral("title"), event.title.isEmpty() ? event.path : event.title},
             {QStringLiteral("entryKey"), key},
-            {QStringLiteral("root"), newRootSnapshot},
+            {QStringLiteral("snapshot"), newRootSnapshot},
         };
         emit presentationChanged();
         return;
@@ -144,6 +144,14 @@ void FyreNavigationCoordinator::applyNavigationEvent(
         }
     } else if (hint == PresentationHint::Replace) {
         if (m_stack.isEmpty()) {
+            m_stack.append(std::move(entry));
+        } else if (event.entryIndex >= 0 && event.entryIndex < m_stack.back().entryIndex) {
+            const qsizetype targetSize = std::max<qsizetype>(1, static_cast<qsizetype>(event.entryIndex) + 1);
+            while (m_stack.size() > targetSize) {
+                m_stack.removeLast();
+            }
+            m_stack.back() = std::move(entry);
+        } else if (event.entryIndex > m_stack.back().entryIndex) {
             m_stack.append(std::move(entry));
         } else {
             m_stack.back() = std::move(entry);

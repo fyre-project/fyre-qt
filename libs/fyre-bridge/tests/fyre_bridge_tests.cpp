@@ -429,14 +429,20 @@ void FyreBridgeTests::testVssSupportsQueriesAndMemoization() {
     QCOMPARE(caps.cacheHits(), quint64(0));
     QCOMPARE(caps.cacheMisses(), quint64(0));
 
-    QVERIFY(caps.evaluateSupports(u"(backdrop-blur: 16px) and (hyprland-blur: true)"));
+    QVERIFY(caps.evaluateSupports(u"(corner-radius: 12px) and (elevation: 4)"));
     QCOMPARE(caps.cacheMisses(), quint64(1));
     QCOMPARE(caps.cacheHits(), quint64(0));
 
     // Repeating identical query hits memoization cache
-    QVERIFY(caps.evaluateSupports(u"(backdrop-blur: 16px) and (hyprland-blur: true)"));
+    QVERIFY(caps.evaluateSupports(u"(corner-radius: 12px) and (elevation: 4)"));
     QCOMPARE(caps.cacheMisses(), quint64(1));
     QCOMPARE(caps.cacheHits(), quint64(1));
+
+    // Ghost / unimplemented modifiers must honestly report unsupported
+    QVERIFY(!caps.evaluateSupports(u"(backdrop-blur: 16px)"));
+    QVERIFY(!caps.evaluateSupports(u"(hyprland-blur: true)"));
+    QVERIFY(!caps.evaluateSupports(u"feature(hyprland-blur)"));
+    QVERIFY(!caps.evaluateSupports(u"modifier(blur)"));
 
     QVERIFY(caps.evaluateSupports(u"not (nonexistent-prop: 123)"));
     QVERIFY(caps.evaluateSupports(u"selector(Button:focus) or (nonexistent: 1)"));

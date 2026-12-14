@@ -16,8 +16,8 @@ Item {
         border: "#2f3549",
         borderFocus: "#7aa2f7",
         textPrimary: "#c0caf5",
-        textSecondary: "#9aa5ce",
-        textMuted: "#565f89",
+        textSecondary: "#a9b4db",
+        textMuted: "#8c97be",
         accent: "#7aa2f7",
         accentHover: "#89b4fa",
         accentText: "#131520",
@@ -43,6 +43,39 @@ Item {
         return staticNodeData ? staticNodeData : ({})
     }
 
+    function resolveThemeColorToken(raw) {
+        var s = String(raw || "")
+        if (s === "theme:primary") return theme.textPrimary
+        if (s === "theme:secondary") return theme.textSecondary
+        if (s === "theme:accent") return theme.accent
+        return s
+    }
+
+    function resolveStyleWithTheme(rawStyle) {
+        if (!rawStyle) return ({})
+        var needsMap = false
+        var keys = ["color", "background", "borderColor", "fillColor", "strokeColor", "strokeBorderColor"]
+        for (var i = 0; i < keys.length; ++i) {
+            var v = rawStyle[keys[i]]
+            if (typeof v === "string" && v.indexOf("theme:") === 0) {
+                needsMap = true
+                break
+            }
+        }
+        if (!needsMap) return rawStyle
+        var copy = {}
+        for (var prop in rawStyle) {
+            copy[prop] = rawStyle[prop]
+        }
+        for (var j = 0; j < keys.length; ++j) {
+            var k = keys[j]
+            if (typeof copy[k] === "string" && copy[k].indexOf("theme:") === 0) {
+                copy[k] = resolveThemeColorToken(copy[k])
+            }
+        }
+        return copy
+    }
+
     readonly property bool effectiveFrozen: isFrozenSnapshot || Boolean(nodeData && nodeData.isFrozenSnapshot)
     readonly property bool canDispatchEvents: !effectiveFrozen && Boolean(session && Number(nodeId) > 0)
     readonly property bool reducedMotion: Boolean(session && session.reducedMotion)
@@ -55,7 +88,7 @@ Item {
     readonly property bool isUnknownTag: Boolean(nodeData && nodeData.unknownTag)
     readonly property string displayText: nodeData && nodeData.displayText !== undefined ? String(nodeData.displayText) : ""
     readonly property var attrs: nodeData && nodeData.attrs ? nodeData.attrs : ({})
-    readonly property var style: nodeData && nodeData.style ? nodeData.style : ({})
+    readonly property var style: resolveStyleWithTheme(nodeData && nodeData.style ? nodeData.style : ({}))
     readonly property var aria: nodeData && nodeData.aria ? nodeData.aria : ({})
     readonly property var styleEvents: (style && style.events) ? style.events : ({})
     readonly property var styleBindings: (style && style.bindings) ? style.bindings : ({})
@@ -196,7 +229,7 @@ Item {
         return Qt.AlignTop | Qt.AlignLeft
     }
 
-    // Incremental ListModel preserving child delegate identity across atomic commits.
+    // Incremental ListModel preserving child delegate identity across atomic commits (insert/remove/move, never clear!).
     ListModel {
         id: childModel
     }
@@ -205,28 +238,60 @@ Item {
         var isLive = Boolean(session && Number(nodeId) > 0 && !effectiveFrozen)
         if (isLive) {
             var ids = (nodeData && nodeData.childIds) ? nodeData.childIds : []
-            var same = (ids.length === childModel.count)
-            if (same) {
-                for (var i = 0; i < ids.length; ++i) {
-                    if (Number(childModel.get(i).childNodeId) !== Number(ids[i])) {
-                        same = false
+            var desiredSet = {}
+            for (var t = 0; t < ids.length; ++t) {
+                desiredSet[Number(ids[t])] = true
+            }
+
+            // Pass 1: Remove deleted or static rows backwards so indices remain valid
+            for (var i = childModel.count - 1; i >= 0; --i) {
+                var row = childModel.get(i)
+                if (row.isStatic || !desiredSet[Number(row.childNodeId)]) {
+                    childModel.remove(i, 1)
+                }
+            }
+
+            // Pass 2: Align order in-place using move() / insert() to preserve existing sibling delegates
+            for (var targetIdx = 0; targetIdx < ids.length; ++targetIdx) {
+                var wantId = Number(ids[targetIdx])
+                if (targetIdx < childModel.count && Number(childModel.get(targetIdx).childNodeId) === wantId) {
+                    continue
+                }
+                var existingIdx = -1
+                for (var k = targetIdx + 1; k < childModel.count; ++k) {
+                    if (Number(childModel.get(k).childNodeId) === wantId) {
+                        existingIdx = k
                         break
                     }
                 }
-            }
-            if (!same) {
-                childModel.clear()
-                for (var j = 0; j < ids.length; ++j) {
-                    childModel.append({ childNodeId: Number(ids[j]), isStatic: false, staticIdx: -1 })
+                if (existingIdx >= 0) {
+                    childModel.move(existingIdx, targetIdx, 1)
+                } else {
+                    childModel.insert(targetIdx, { childNodeId: wantId, isStatic: false, staticIdx: -1 })
                 }
+            }
+
+            // Trim any unexpected extras
+            while (childModel.count > ids.length) {
+                childModel.remove(childModel.count - 1, 1)
             }
         } else {
             var kids = staticChildren
-            if (kids.length !== childModel.count) {
-                childModel.clear()
-                for (var k = 0; k < kids.length; ++k) {
-                    childModel.append({ childNodeId: 0, isStatic: true, staticIdx: k })
+            var needReset = false
+            for (var s = 0; s < childModel.count; ++s) {
+                if (!childModel.get(s).isStatic) {
+                    needReset = true
+                    break
                 }
+            }
+            if (needReset) {
+                childModel.clear()
+            }
+            while (childModel.count > kids.length) {
+                childModel.remove(childModel.count - 1, 1)
+            }
+            for (var c = childModel.count; c < kids.length; ++c) {
+                childModel.append({ childNodeId: 0, isStatic: true, staticIdx: c })
             }
         }
     }
@@ -236,7 +301,7 @@ Item {
     function reportGeometryDeferred() {
         if (!canDispatchEvents || width <= 0 || height <= 0) return
         var pt = mapToItem(null, 0, 0)
-        var gk = Math.round(pt.x) + "," + Math.round(pt.y) + "," + Math.round(width) + "," + Math.round(height)
+        var gk = Math.round(pt.x) + "," + Math.round(pt.y) + "," + Math.round(width) + "," + Math.round(height) + "," + (visible ? "1" : "0")
         if (gk === lastReportedGeomKey) return
         lastReportedGeomKey = gk
         session.reportNodeGeometry(
@@ -250,9 +315,28 @@ Item {
             displayText)
     }
 
+    function isDirectFocusOwner() {
+        if (!activeFocus) return false
+        var w = Window.window
+        if (!w || !w.activeFocusItem) return false
+        var fi = w.activeFocusItem
+        if (fi === nodeRoot) return true
+        var cur = fi
+        while (cur && cur !== nodeRoot) {
+            if (cur.hasNodePayload !== undefined && cur !== nodeRoot) {
+                return false
+            }
+            cur = cur.parent
+        }
+        return cur === nodeRoot
+    }
+
     onNodeDataChanged: syncChildModel()
+    onXChanged: if (canDispatchEvents) Qt.callLater(reportGeometryDeferred)
+    onYChanged: if (canDispatchEvents) Qt.callLater(reportGeometryDeferred)
     onWidthChanged: if (canDispatchEvents) Qt.callLater(reportGeometryDeferred)
     onHeightChanged: if (canDispatchEvents) Qt.callLater(reportGeometryDeferred)
+    onVisibleChanged: if (canDispatchEvents) Qt.callLater(reportGeometryDeferred)
 
     onNodeFocusedChanged: {
         if (nodeFocused && canDispatchEvents) {
@@ -279,12 +363,15 @@ Item {
     }
 
     Component.onDestruction: {
-        if (canDispatchEvents && styleEvents && styleEvents.onDisappear) {
-            session.dispatchCustomEvent(nodeId, String(styleEvents.onDisappear), {})
+        if (canDispatchEvents) {
+            session.removeNodeGeometry(nodeId)
+            if (styleEvents && styleEvents.onDisappear) {
+                session.dispatchCustomEvent(nodeId, String(styleEvents.onDisappear), {})
+            }
         }
     }
 
-    // Hover & keyboard event forwarding
+    // Hover & keyboard event forwarding (zero double-dispatch, zero N× ancestor bubbling)
     HoverHandler {
         enabled: nodeRoot.canDispatchEvents
         onHoveredChanged: {
@@ -327,7 +414,7 @@ Item {
     }
 
     Keys.onPressed: function(event) {
-        if (!nodeRoot.canDispatchEvents) return
+        if (!nodeRoot.canDispatchEvents || !nodeRoot.isDirectFocusOwner()) return
         nodeRoot.session.dispatchKeyEvent(
             nodeRoot.nodeId,
             event.text || String(event.key),
@@ -337,7 +424,7 @@ Item {
     }
 
     Keys.onReleased: function(event) {
-        if (!nodeRoot.canDispatchEvents) return
+        if (!nodeRoot.canDispatchEvents || !nodeRoot.isDirectFocusOwner()) return
         nodeRoot.session.dispatchKeyEvent(
             nodeRoot.nodeId,
             event.text || String(event.key),
@@ -480,37 +567,66 @@ Item {
 
     // $binding-driven modifier presentation (sheet / alert / popover / fullScreenCover)
     Loader {
+        id: bindingOverlayLoader
         active: nodeRoot.hasNodePayload
                 && Boolean(nodeRoot.styleBindings
                            && (nodeRoot.styleBindings.sheet || nodeRoot.styleBindings.alert
                                || nodeRoot.styleBindings.popover || nodeRoot.styleBindings.fullScreenCover))
         sourceComponent: Item {
+            id: bindHost
             readonly property var activeBind: nodeRoot.styleBindings.sheet
                                               || nodeRoot.styleBindings.alert
                                               || nodeRoot.styleBindings.popover
                                               || nodeRoot.styleBindings.fullScreenCover
                                               || ({})
-            readonly property string bindAttr: activeBind.attr ? String(activeBind.attr) : ""
-            readonly property string bindKind: activeBind.kind ? String(activeBind.kind) : "sheet"
+            readonly property string bindAttr: activeBind.attributeName
+                                               ? String(activeBind.attributeName)
+                                               : (activeBind.attr ? String(activeBind.attr) : "")
+            readonly property string bindKind: activeBind.kind
+                                               ? String(activeBind.kind)
+                                               : (nodeRoot.styleBindings.sheet ? "sheet"
+                                                  : (nodeRoot.styleBindings.alert ? "alert"
+                                                     : (nodeRoot.styleBindings.popover ? "popover" : "fullScreenCover")))
+            readonly property string bindEventName: activeBind.eventName
+                                                    ? String(activeBind.eventName)
+                                                    : (bindKind + ":dismiss")
+            readonly property string bindTitle: activeBind.title
+                                                ? String(activeBind.title)
+                                                : nodeRoot.attrStr("title", bindKind.toUpperCase())
+            readonly property string contentSlotName: activeBind.contentSlot ? String(activeBind.contentSlot) : ""
+            readonly property string actionsSlotName: activeBind.actionsSlot ? String(activeBind.actionsSlot) : ""
             readonly property bool presented: bindAttr !== "" && nodeRoot.attrBool(bindAttr, false)
 
+            function syncOpenState() {
+                if (presented) {
+                    if (!bindPopup.opened) bindPopup.open()
+                } else {
+                    if (bindPopup.opened || bindPopup.visible) bindPopup.close()
+                }
+            }
+
+            onPresentedChanged: syncOpenState()
+            Component.onCompleted: if (presented) syncOpenState()
+
             Popup {
-                parent: Overlay.overlay
+                id: bindPopup
+                parent: bindHost.Overlay.overlay ? bindHost.Overlay.overlay : bindHost
                 anchors.centerIn: parent
-                modal: bindKind !== "popover"
+                modal: bindHost.bindKind !== "popover"
                 focus: true
-                visible: presented
-                width: bindKind === "fullScreenCover"
+                closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+                width: bindHost.bindKind === "fullScreenCover"
                        ? (parent ? parent.width : 640)
-                       : Math.min(440, (parent ? parent.width : 640) - 48)
+                       : Math.min(440, Math.max(260, (parent ? parent.width : 640) - 48))
                 padding: 18
+
                 onClosed: {
-                    if (presented && nodeRoot.canDispatchEvents && bindAttr !== "") {
-                        nodeRoot.session.updateBinding(nodeRoot.nodeId, bindAttr, false, bindKind + ":dismiss")
+                    if (bindHost.presented && nodeRoot.canDispatchEvents && bindHost.bindAttr !== "") {
+                        nodeRoot.session.updateBinding(nodeRoot.nodeId, bindHost.bindAttr, false, bindHost.bindEventName)
                     }
                 }
                 background: Rectangle {
-                    radius: bindKind === "fullScreenCover" ? 0 : 12
+                    radius: bindHost.bindKind === "fullScreenCover" ? 0 : 12
                     color: nodeRoot.theme.surfaceElevated
                     border.width: 1
                     border.color: nodeRoot.theme.borderFocus
@@ -518,25 +634,55 @@ Item {
                 contentItem: ColumnLayout {
                     spacing: 12
                     Text {
-                        text: nodeRoot.attrStr("title", bindKind.toUpperCase())
+                        text: bindHost.bindTitle
                         color: nodeRoot.theme.textPrimary
                         font.pixelSize: 15
                         font.weight: Font.DemiBold
                     }
                     Text {
+                        visible: bindHost.contentSlotName === ""
                         text: nodeRoot.attrStr("message", nodeRoot.displayText)
                         color: nodeRoot.theme.textSecondary
                         font.pixelSize: 13
                         wrapMode: Text.WordWrap
                         Layout.fillWidth: true
                     }
+                    Repeater {
+                        model: (bindHost.contentSlotName !== "" || bindHost.actionsSlotName !== "") ? childModel : null
+                        delegate: FyreChildSlot {
+                            readonly property var info: nodeRoot.childNodeInfoAt(index)
+                            readonly property string slotName: info && info.templateSlot ? String(info.templateSlot) : ""
+                            visible: (bindHost.contentSlotName !== "" && slotName === bindHost.contentSlotName)
+                                     || (bindHost.actionsSlotName !== "" && slotName === bindHost.actionsSlotName)
+                            Layout.fillWidth: true
+                            session: nodeRoot.session
+                            theme: nodeRoot.theme
+                            nodeId: model.isStatic ? 0 : model.childNodeId
+                            staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
+                            parentOrientation: "vertical"
+                            isFrozenSnapshot: nodeRoot.effectiveFrozen
+                        }
+                    }
                     Button {
+                        id: bindDismissBtn
                         text: "Dismiss"
                         Layout.alignment: Qt.AlignRight
-                        onClicked: {
-                            if (nodeRoot.canDispatchEvents && bindAttr !== "") {
-                                nodeRoot.session.updateBinding(nodeRoot.nodeId, bindAttr, false, bindKind + ":dismiss")
-                            }
+                        onClicked: bindPopup.close()
+                        leftPadding: 14
+                        rightPadding: 14
+                        topPadding: 7
+                        bottomPadding: 7
+                        contentItem: Text {
+                            text: bindDismissBtn.text
+                            color: nodeRoot.theme.accentText
+                            font.pixelSize: 12
+                            font.weight: Font.DemiBold
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        background: Rectangle {
+                            radius: 7
+                            color: bindDismissBtn.hovered ? nodeRoot.theme.accentHover : nodeRoot.theme.accent
                         }
                     }
                 }

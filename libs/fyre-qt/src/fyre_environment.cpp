@@ -32,8 +32,8 @@ void FyreEnvironmentMonitor::observeStyleHints() {
         return;
     }
     if (QStyleHints* hints = QGuiApplication::styleHints()) {
-        connect(hints, &QStyleHints::colorSchemeChanged, this, [this](Qt::ColorScheme) {
-            syncNow();
+        connect(hints, &QStyleHints::colorSchemeChanged, this, [this](Qt::ColorScheme scheme) {
+            handleSystemColorSchemeChanged(scheme);
         });
     }
 }
@@ -56,6 +56,24 @@ void FyreEnvironmentMonitor::attachWindow(QQuickWindow* window) {
         });
         handleViewportChanged();
     }
+}
+
+double FyreEnvironmentMonitor::currentRefreshRateHz() const {
+    if (m_window != nullptr) {
+        if (QScreen* scr = m_window->screen()) {
+            const double rate = scr->refreshRate();
+            if (std::isfinite(rate) && rate >= 24.0) {
+                return rate;
+            }
+        }
+    }
+    if (QScreen* primary = QGuiApplication::primaryScreen()) {
+        const double rate = primary->refreshRate();
+        if (std::isfinite(rate) && rate >= 24.0) {
+            return rate;
+        }
+    }
+    return 60.0;
 }
 
 void FyreEnvironmentMonitor::setReducedMotion(bool reducedMotion) {
@@ -93,6 +111,36 @@ void FyreEnvironmentMonitor::setPreferredTextScale(double scale) {
     syncNow();
 }
 
+void FyreEnvironmentMonitor::handleSystemColorSchemeChanged(Qt::ColorScheme scheme) {
+    if (m_engine == nullptr || m_engine->host() == nullptr) {
+        return;
+    }
+    if (m_engine->hasExplicitThemeOverride()) {
+        return;
+    }
+
+    ClientProfile profile = m_engine->host()->clientProfile();
+    if (scheme == Qt::ColorScheme::Light) {
+        profile.colorScheme = ColorScheme::Light;
+        profile.theme = OmarchyTheme::SystemLight;
+    } else if (scheme == Qt::ColorScheme::Dark) {
+        profile.colorScheme = ColorScheme::Dark;
+        if (profile.theme == OmarchyTheme::SystemLight) {
+            profile.theme = OmarchyTheme::TokyoNight;
+        }
+    } else {
+        return;
+    }
+
+    UserPreferences prefs;
+    prefs.colorScheme = (profile.colorScheme == ColorScheme::Dark) ? 1u : 0u;
+    prefs.reducedMotion = m_reducedMotion;
+    prefs.highContrast = m_highContrast;
+    m_engine->host()->setPreferences(prefs);
+    m_engine->setClientProfile(profile);
+    emit environmentChanged();
+}
+
 void FyreEnvironmentMonitor::handleViewportChanged() {
     syncNow();
 }
@@ -123,48 +171,37 @@ void FyreEnvironmentMonitor::syncNow() {
     const QString tFmt = sysLocale.timeFormat(QLocale::ShortFormat);
     profile.hourCycle = tFmt.contains(u'A', Qt::CaseInsensitive) ? QStringLiteral("h12") : QStringLiteral("h23");
 
-    double refreshHz = 60.0;
+    const double refreshHz = currentRefreshRateHz();
     if (m_window != nullptr) {
-        if (m_window->width() > 0) profile.width = m_window->width();
-        if (m_window->height() > 0) profile.height = m_window->height();
         const double dpr = m_window->effectiveDevicePixelRatio();
         if (std::isfinite(dpr) && dpr > 0.0) {
             profile.scale = dpr;
         }
-        if (QScreen* scr = m_window->screen()) {
-            const double rate = scr->refreshRate();
-            if (std::isfinite(rate) && rate >= 24.0) {
-                refreshHz = rate;
-            }
+        // Only apply full-window dimensions when FyreView hasn't claimed content-stage viewport ownership.
+        if (!m_stageViewportOwned) {
+            if (m_window->width() > 0) profile.width = m_window->width();
+            if (m_window->height() > 0) profile.height = m_window->height();
         }
     }
     profile.orientation = (profile.width >= profile.height) ? QStringLiteral("landscape") : QStringLiteral("portrait");
 
-    if (QGuiApplication::instance() != nullptr) {
-        if (const QStyleHints* hints = QGuiApplication::styleHints()) {
-            if (hints->colorScheme() == Qt::ColorScheme::Light) {
-                profile.colorScheme = ColorScheme::Light;
-            } else if (hints->colorScheme() == Qt::ColorScheme::Dark) {
-                profile.colorScheme = ColorScheme::Dark;
-            }
-        }
-    }
-
+    // Preserve profile.colorScheme (never clobber user-selected Dark/Light theme on window resize!).
     UserPreferences prefs;
     prefs.colorScheme = (profile.colorScheme == ColorScheme::Dark) ? 1u : 0u;
     prefs.reducedMotion = m_reducedMotion;
     prefs.highContrast = m_highContrast;
 
-    ViewportMetrics vp{
-        static_cast<double>(profile.width),
-        static_cast<double>(profile.height),
-        profile.scale,
-        refreshHz,
-    };
-
     m_engine->host()->setPreferences(prefs);
     for (TabId tid : m_engine->openTabIds()) {
-        m_engine->host()->setViewport(tid, vp);
+        if (!m_stageViewportOwned) {
+            const ViewportMetrics vp{
+                static_cast<double>(profile.width),
+                static_cast<double>(profile.height),
+                profile.scale,
+                refreshHz,
+            };
+            m_engine->host()->setViewport(tid, vp);
+        }
         m_engine->host()->setCssEnv(tid, m_cssEnv);
     }
     m_engine->setClientProfile(profile);

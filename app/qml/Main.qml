@@ -10,6 +10,32 @@ ApplicationWindow {
     property int sourceTabIndex: 0
     property bool lifecycleBarOpen: false
     property bool copiedFeedback: false
+    property bool nativeMenuBarActive: typeof hasNativeMenuBar !== "undefined" ? Boolean(hasNativeMenuBar) : false
+
+    Shortcut {
+        enabled: !appWindow.nativeMenuBarActive
+        sequences: [StandardKey.Refresh, "Ctrl+R"]
+        onActivated: showcase.reloadCurrent()
+    }
+    Shortcut {
+        enabled: !appWindow.nativeMenuBarActive
+        sequences: [StandardKey.Back, "Ctrl+["]
+        onActivated: {
+            if (activeSession && activeSession.canGoBack) {
+                activeSession.goBack()
+            }
+        }
+    }
+    Shortcut {
+        enabled: !appWindow.nativeMenuBarActive
+        sequence: "Ctrl+I"
+        onActivated: appWindow.inspectorOpen = !appWindow.inspectorOpen
+    }
+    Shortcut {
+        enabled: !appWindow.nativeMenuBarActive
+        sequences: [StandardKey.Quit, "Ctrl+Q"]
+        onActivated: Qt.quit()
+    }
 
     readonly property var theme: showcase.theme
     readonly property var activeSession: showcase.session
@@ -107,6 +133,8 @@ ApplicationWindow {
                                 width: 28
                                 height: 28
                                 source: "qrc:/fyre/showcase/resources/fyre-mark.png"
+                                sourceSize: Qt.size(Math.round(width * Screen.devicePixelRatio), Math.round(height * Screen.devicePixelRatio))
+                                asynchronous: true
                                 fillMode: Image.PreserveAspectFit
                                 smooth: true
                                 mipmap: true
@@ -369,9 +397,9 @@ ApplicationWindow {
 
                 RowLayout {
                     anchors.fill: parent
-                    anchors.leftMargin: 18
-                    anchors.rightMargin: 18
-                    spacing: 10
+                    anchors.leftMargin: 14
+                    anchors.rightMargin: 14
+                    spacing: 8
 
                     Button {
                         id: backBtn
@@ -398,32 +426,51 @@ ApplicationWindow {
                         }
                     }
 
-                    Text {
-                        text: showcase.activeRouteTitle
-                        color: theme.textPrimary
-                        font.pixelSize: 16
-                        font.weight: Font.DemiBold
-                    }
-
-                    Rectangle {
-                        radius: 6
-                        color: theme.surfaceInput
-                        border.width: 1
-                        border.color: theme.border
-                        implicitWidth: pathTxt.implicitWidth + 16
-                        implicitHeight: 24
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 120
+                        spacing: 8
 
                         Text {
-                            id: pathTxt
-                            anchors.centerIn: parent
-                            text: showcase.activeRoutePath
-                            color: theme.accent
-                            font.family: "Menlo"
-                            font.pixelSize: 11
+                            id: routeTitleTxt
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 64
+                            Layout.maximumWidth: implicitWidth
+                            text: showcase.activeRouteTitle
+                            color: theme.textPrimary
+                            font.pixelSize: 15
+                            font.weight: Font.DemiBold
+                            elide: Text.ElideRight
+                            maximumLineCount: 1
                         }
-                    }
 
-                    Item { Layout.fillWidth: true }
+                        Rectangle {
+                            radius: 6
+                            color: theme.surfaceInput
+                            border.width: 1
+                            border.color: theme.border
+                            Layout.maximumWidth: 132
+                            implicitWidth: Math.min(132, pathTxt.implicitWidth + 14)
+                            implicitHeight: 24
+
+                            Text {
+                                id: pathTxt
+                                anchors.fill: parent
+                                anchors.leftMargin: 7
+                                anchors.rightMargin: 7
+                                horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter
+                                text: showcase.activeRoutePath
+                                color: theme.accent
+                                font.family: "Menlo"
+                                font.pixelSize: 11
+                                elide: Text.ElideMiddle
+                                maximumLineCount: 1
+                            }
+                        }
+
+                        Item { Layout.fillWidth: true }
+                    }
 
                     // Telemetry pills
                     Rectangle {
@@ -431,7 +478,7 @@ ApplicationWindow {
                         color: theme.surfaceBg
                         border.width: 1
                         border.color: theme.border
-                        implicitWidth: nodeMetric.implicitWidth + 14
+                        implicitWidth: nodeMetric.implicitWidth + 12
                         implicitHeight: 26
 
                         Text {
@@ -449,7 +496,7 @@ ApplicationWindow {
                         color: theme.surfaceBg
                         border.width: 1
                         border.color: theme.border
-                        implicitWidth: latMetric.implicitWidth + 14
+                        implicitWidth: latMetric.implicitWidth + 12
                         implicitHeight: 26
 
                         Text {
@@ -468,7 +515,7 @@ ApplicationWindow {
                         color: theme.surfaceBg
                         border.width: 1
                         border.color: diagCnt === 0 ? theme.border : theme.warning
-                        implicitWidth: diagMetric.implicitWidth + 14
+                        implicitWidth: diagMetric.implicitWidth + 12
                         implicitHeight: 26
 
                         Text {
@@ -486,8 +533,8 @@ ApplicationWindow {
                         id: simBtn
                         text: "Lifecycle"
                         onClicked: appWindow.lifecycleBarOpen = !appWindow.lifecycleBarOpen
-                        leftPadding: 10
-                        rightPadding: 10
+                        leftPadding: 9
+                        rightPadding: 9
                         topPadding: 6
                         bottomPadding: 6
                         contentItem: Text {
@@ -513,8 +560,8 @@ ApplicationWindow {
                         id: sourceBtn
                         text: "Source"
                         onClicked: appWindow.inspectorOpen = !appWindow.inspectorOpen
-                        leftPadding: 12
-                        rightPadding: 12
+                        leftPadding: 10
+                        rightPadding: 10
                         topPadding: 6
                         bottomPadding: 6
                         contentItem: Text {
@@ -540,8 +587,8 @@ ApplicationWindow {
                         id: reloadBtn
                         text: "\u21BB Reload"
                         onClicked: showcase.reloadCurrent()
-                        leftPadding: 12
-                        rightPadding: 12
+                        leftPadding: 10
+                        rightPadding: 10
                         topPadding: 6
                         bottomPadding: 6
                         contentItem: Text {
@@ -580,12 +627,12 @@ ApplicationWindow {
 
                 RowLayout {
                     anchors.fill: parent
-                    anchors.leftMargin: 16
-                    anchors.rightMargin: 16
-                    spacing: 8
+                    anchors.leftMargin: 12
+                    anchors.rightMargin: 12
+                    spacing: 6
 
                     Text {
-                        text: "LIFECYCLE SIMULATOR"
+                        text: "LIFECYCLE"
                         color: theme.textMuted
                         font.pixelSize: 10
                         font.weight: Font.Bold
@@ -605,8 +652,8 @@ ApplicationWindow {
                         delegate: Button {
                             text: modelData.label
                             onClicked: showcase.simulateLifecycleState(modelData.action)
-                            leftPadding: 9
-                            rightPadding: 9
+                            leftPadding: 7
+                            rightPadding: 7
                             topPadding: 4
                             bottomPadding: 4
                             contentItem: Text {
@@ -629,12 +676,38 @@ ApplicationWindow {
                     Item { Layout.fillWidth: true }
 
                     CheckBox {
+                        id: reducedMotionCheck
+                        readonly property bool incomingReduced: showcase.reducedMotion
                         text: "Reduced Motion"
-                        checked: showcase.reducedMotion
+                        Component.onCompleted: checked = incomingReduced
+                        onIncomingReducedChanged: {
+                            if (checked !== incomingReduced) {
+                                checked = incomingReduced
+                            }
+                        }
                         onToggled: showcase.setReducedMotion(checked)
+                        indicator: Rectangle {
+                            implicitWidth: 16
+                            implicitHeight: 16
+                            x: reducedMotionCheck.leftPadding
+                            y: (reducedMotionCheck.height - height) / 2
+                            radius: 4
+                            color: reducedMotionCheck.checked ? theme.accent : theme.surfaceInput
+                            border.width: 1.5
+                            border.color: reducedMotionCheck.checked ? theme.accent : theme.border
+
+                            Text {
+                                anchors.centerIn: parent
+                                visible: reducedMotionCheck.checked
+                                text: "\u2713"
+                                color: theme.accentText
+                                font.pixelSize: 11
+                                font.weight: Font.Bold
+                            }
+                        }
                         contentItem: Text {
-                            leftPadding: parent.indicator.width + 6
-                            text: parent.text
+                            leftPadding: reducedMotionCheck.indicator.width + 6
+                            text: reducedMotionCheck.text
                             color: theme.textSecondary
                             font.pixelSize: 11
                             verticalAlignment: Text.AlignVCenter

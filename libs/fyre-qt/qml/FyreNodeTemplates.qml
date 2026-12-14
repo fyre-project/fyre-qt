@@ -19,8 +19,8 @@ QtObject {
             border: "#2f3549",
             borderFocus: "#7aa2f7",
             textPrimary: "#c0caf5",
-            textSecondary: "#9aa5ce",
-            textMuted: "#565f89",
+            textSecondary: "#a9b4db",
+            textMuted: "#8c97be",
             accent: "#7aa2f7",
             accentHover: "#89b4fa",
             accentText: "#131520",
@@ -381,6 +381,50 @@ QtObject {
                 contentWidth: availableWidth
                 clip: true
 
+                function reportInnerScroll() {
+                    if (!nodeRoot.canDispatchEvents || !innerScroll.contentItem) return
+                    var flick = innerScroll.contentItem
+                    if (flick.contentY === undefined) return
+                    nodeRoot.session.reportScrollMetrics(
+                        nodeRoot.nodeId,
+                        flick.contentWidth,
+                        flick.contentHeight,
+                        flick.contentX,
+                        flick.contentY,
+                        innerScroll.availableWidth,
+                        innerScroll.availableHeight)
+                }
+
+                onWidthChanged: Qt.callLater(reportInnerScroll)
+                onHeightChanged: Qt.callLater(reportInnerScroll)
+                Component.onCompleted: Qt.callLater(reportInnerScroll)
+
+                Connections {
+                    target: innerScroll.contentItem
+                    ignoreUnknownSignals: true
+                    function onContentXChanged() { Qt.callLater(innerScroll.reportInnerScroll) }
+                    function onContentYChanged() { Qt.callLater(innerScroll.reportInnerScroll) }
+                    function onContentWidthChanged() { Qt.callLater(innerScroll.reportInnerScroll) }
+                    function onContentHeightChanged() { Qt.callLater(innerScroll.reportInnerScroll) }
+                }
+
+                Connections {
+                    target: nodeRoot.session
+                    ignoreUnknownSignals: true
+                    function onScrollCommandChanged() {
+                        if (!nodeRoot.session || !innerScroll.contentItem) return
+                        var cmd = nodeRoot.session.latestScrollCommand
+                        if (!cmd || Number(cmd.nodeId || 0) !== Number(nodeRoot.nodeId)) return
+                        var flick = innerScroll.contentItem
+                        if (flick.contentY === undefined) return
+                        if (cmd.kind === "scrollTo") {
+                            var maxY = Math.max(0, flick.contentHeight - innerScroll.availableHeight)
+                            flick.contentY = Math.max(0, Math.min(maxY, Number(cmd.y || 0)))
+                            innerScroll.reportInnerScroll()
+                        }
+                    }
+                }
+
                 ColumnLayout {
                     width: innerScroll.availableWidth
                     spacing: nodeRoot.effectiveSpacing(10)
@@ -476,7 +520,15 @@ QtObject {
         Rectangle {
             readonly property var nodeRoot: (parent && parent.hostNode) ? parent.hostNode : templatesRoot._emptyNode
             readonly property var childModel: (parent && parent.hostChildModel) ? parent.hostChildModel : templatesRoot._emptyModel
+            id: gbRect
             readonly property string boxTitle: nodeRoot.attrStr("title", nodeRoot.attrStr("label", ""))
+            readonly property bool hasLabelSlot: {
+                for (var i = 0; i < childModel.count; ++i) {
+                    var info = templatesRoot.childNodeInfoAt(nodeRoot, childModel, i)
+                    if (info && info.templateSlot === "label") return true
+                }
+                return false
+            }
             implicitWidth: gbCol.implicitWidth + 32
             implicitHeight: gbCol.implicitHeight + 28
             radius: nodeRoot.style.hasRadius ? Number(nodeRoot.style.radius) : 12
@@ -491,15 +543,29 @@ QtObject {
                 spacing: 10
 
                 Text {
-                    visible: parent.parent.boxTitle !== ""
-                    text: parent.parent.boxTitle
+                    visible: !gbRect.hasLabelSlot && gbRect.boxTitle !== ""
+                    text: gbRect.boxTitle
                     color: nodeRoot.theme.textPrimary
                     font.pixelSize: 13
                     font.weight: Font.DemiBold
                 }
 
+                Repeater {
+                    model: gbRect.hasLabelSlot ? childModel : null
+                    delegate: FyreChildSlot {
+                        readonly property var info: templatesRoot.childNodeInfoAt(nodeRoot, childModel, index)
+                        visible: Boolean(info && info.templateSlot === "label")
+                        session: nodeRoot.session
+                        theme: nodeRoot.theme
+                        nodeId: model.isStatic ? 0 : model.childNodeId
+                        staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
+                        parentOrientation: "horizontal"
+                        isFrozenSnapshot: nodeRoot.effectiveFrozen
+                    }
+                }
+
                 Rectangle {
-                    visible: parent.parent.boxTitle !== ""
+                    visible: gbRect.hasLabelSlot || gbRect.boxTitle !== ""
                     Layout.fillWidth: true
                     height: 1
                     color: nodeRoot.theme.border
@@ -508,6 +574,8 @@ QtObject {
                 Repeater {
                     model: childModel
                     delegate: FyreChildSlot {
+                        readonly property var info: templatesRoot.childNodeInfoAt(nodeRoot, childModel, index)
+                        visible: !(info && info.templateSlot === "label") && (item ? item.nodeVisible : true)
                         session: nodeRoot.session
                         theme: nodeRoot.theme
                         nodeId: model.isStatic ? 0 : model.childNodeId
@@ -631,13 +699,41 @@ QtObject {
         ColumnLayout {
             readonly property var nodeRoot: (parent && parent.hostNode) ? parent.hostNode : templatesRoot._emptyNode
             readonly property var childModel: (parent && parent.hostChildModel) ? parent.hostChildModel : templatesRoot._emptyModel
+            id: secRoot
+            readonly property bool hasHeaderSlot: {
+                for (var i = 0; i < childModel.count; ++i) {
+                    var info = templatesRoot.childNodeInfoAt(nodeRoot, childModel, i)
+                    if (info && info.templateSlot === "header") return true
+                }
+                return false
+            }
+            readonly property bool hasFooterSlot: {
+                for (var i = 0; i < childModel.count; ++i) {
+                    var info = templatesRoot.childNodeInfoAt(nodeRoot, childModel, i)
+                    if (info && info.templateSlot === "footer") return true
+                }
+                return false
+            }
             spacing: 8
             Text {
-                visible: nodeRoot.attrStr("header", "") !== ""
+                visible: !secRoot.hasHeaderSlot && nodeRoot.attrStr("header", "") !== ""
                 text: nodeRoot.attrStr("header", "").toUpperCase()
                 color: nodeRoot.theme.textMuted
                 font.pixelSize: 11
                 font.weight: Font.Bold
+            }
+            Repeater {
+                model: secRoot.hasHeaderSlot ? childModel : null
+                delegate: FyreChildSlot {
+                    readonly property var info: templatesRoot.childNodeInfoAt(nodeRoot, childModel, index)
+                    visible: Boolean(info && info.templateSlot === "header")
+                    session: nodeRoot.session
+                    theme: nodeRoot.theme
+                    nodeId: model.isStatic ? 0 : model.childNodeId
+                    staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
+                    parentOrientation: "horizontal"
+                    isFrozenSnapshot: nodeRoot.effectiveFrozen
+                }
             }
             Rectangle {
                 Layout.fillWidth: true
@@ -656,6 +752,9 @@ QtObject {
                     Repeater {
                         model: childModel
                         delegate: FyreChildSlot {
+                            readonly property var info: templatesRoot.childNodeInfoAt(nodeRoot, childModel, index)
+                            readonly property string slotName: info && info.templateSlot ? String(info.templateSlot) : ""
+                            visible: slotName !== "header" && slotName !== "footer" && (item ? item.nodeVisible : true)
                             session: nodeRoot.session
                             theme: nodeRoot.theme
                             nodeId: model.isStatic ? 0 : model.childNodeId
@@ -667,10 +766,23 @@ QtObject {
                 }
             }
             Text {
-                visible: nodeRoot.attrStr("footer", "") !== ""
+                visible: !secRoot.hasFooterSlot && nodeRoot.attrStr("footer", "") !== ""
                 text: nodeRoot.attrStr("footer", "")
                 color: nodeRoot.theme.textMuted
                 font.pixelSize: 11
+            }
+            Repeater {
+                model: secRoot.hasFooterSlot ? childModel : null
+                delegate: FyreChildSlot {
+                    readonly property var info: templatesRoot.childNodeInfoAt(nodeRoot, childModel, index)
+                    visible: Boolean(info && info.templateSlot === "footer")
+                    session: nodeRoot.session
+                    theme: nodeRoot.theme
+                    nodeId: model.isStatic ? 0 : model.childNodeId
+                    staticNodeData: model.isStatic ? nodeRoot.staticChildren[model.staticIdx] : null
+                    parentOrientation: "horizontal"
+                    isFrozenSnapshot: nodeRoot.effectiveFrozen
+                }
             }
         }
     }
@@ -841,6 +953,7 @@ QtObject {
             readonly property var nodeRoot: (parent && parent.hostNode) ? parent.hostNode : templatesRoot._emptyNode
             readonly property var childModel: (parent && parent.hostChildModel) ? parent.hostChildModel : templatesRoot._emptyModel
             orientation: Qt.Horizontal
+            clip: true
             implicitWidth: 420
             implicitHeight: nodeRoot.style.hasHeight ? Number(nodeRoot.style.height) : nodeRoot.attrNum("height", 220)
             handle: Rectangle {
@@ -850,6 +963,7 @@ QtObject {
             Repeater {
                 model: childModel
                 delegate: Item {
+                    clip: true
                     SplitView.fillWidth: true
                     SplitView.minimumWidth: 100
                     SplitView.preferredWidth: 200
@@ -873,6 +987,7 @@ QtObject {
             readonly property var nodeRoot: (parent && parent.hostNode) ? parent.hostNode : templatesRoot._emptyNode
             readonly property var childModel: (parent && parent.hostChildModel) ? parent.hostChildModel : templatesRoot._emptyModel
             orientation: Qt.Vertical
+            clip: true
             implicitWidth: 360
             implicitHeight: nodeRoot.style.hasHeight ? Number(nodeRoot.style.height) : nodeRoot.attrNum("height", 260)
             handle: Rectangle {
@@ -882,6 +997,7 @@ QtObject {
             Repeater {
                 model: childModel
                 delegate: Item {
+                    clip: true
                     SplitView.fillHeight: true
                     SplitView.minimumHeight: 60
                     SplitView.preferredHeight: 120
@@ -983,8 +1099,8 @@ QtObject {
             readonly property real cornerR: nodeRoot.style.hasRadius
                                             ? Number(nodeRoot.style.radius)
                                             : nodeRoot.attrNum("cornerRadius", kind === "RoundedRectangle" ? 14 : 0)
-            readonly property string fillCol: nodeRoot.style.hasFill
-                                              ? String(nodeRoot.style.fill)
+            readonly property string fillCol: nodeRoot.style.hasFillColor
+                                              ? String(nodeRoot.style.fillColor)
                                               : (nodeRoot.style.hasBackground
                                                  ? String(nodeRoot.style.background)
                                                  : (nodeRoot.style.hasStroke ? "transparent" : String(nodeRoot.theme.accent)))
@@ -1349,6 +1465,7 @@ QtObject {
             readonly property var childModel: (parent && parent.hostChildModel) ? parent.hostChildModel : templatesRoot._emptyModel
             id: tf
             readonly property string incomingVal: nodeRoot.attrStr("value", nodeRoot.attrStr("text", ""))
+            property var unackedTexts: []
             implicitWidth: 240
             implicitHeight: 38
             enabled: !nodeRoot.attrBool("disabled", false) && !nodeRoot.effectiveFrozen
@@ -1364,14 +1481,32 @@ QtObject {
             topPadding: 8
             bottomPadding: 8
 
-            Component.onCompleted: text = incomingVal
+            Component.onCompleted: {
+                text = incomingVal
+                unackedTexts = []
+            }
             onIncomingValChanged: {
-                if (!activeFocus && text !== incomingVal) {
+                if (!activeFocus) {
+                    unackedTexts = []
+                    if (text !== incomingVal) text = incomingVal
+                    return
+                }
+                var ackIdx = unackedTexts.indexOf(incomingVal)
+                if (ackIdx >= 0) {
+                    unackedTexts = unackedTexts.slice(ackIdx + 1)
+                    return
+                }
+                // Authoritative server mutation (e.g. Reset Form) even while TextField holds focus!
+                unackedTexts = []
+                if (text !== incomingVal) {
                     text = incomingVal
                 }
             }
             onTextEdited: {
                 if (nodeRoot.canDispatchEvents) {
+                    var nextQ = unackedTexts.slice(-31)
+                    nextQ.push(text)
+                    unackedTexts = nextQ
                     nodeRoot.session.editControl(nodeRoot.nodeId, "text", text)
                 }
             }
@@ -1402,6 +1537,7 @@ QtObject {
         Rectangle {
             readonly property var nodeRoot: (parent && parent.hostNode) ? parent.hostNode : templatesRoot._emptyNode
             readonly property var childModel: (parent && parent.hostChildModel) ? parent.hostChildModel : templatesRoot._emptyModel
+            id: taBox
             readonly property string incomingVal: nodeRoot.attrStr("value", nodeRoot.displayText)
             implicitWidth: 280
             implicitHeight: nodeRoot.attrNum("height", 84)
@@ -1409,36 +1545,72 @@ QtObject {
             color: nodeRoot.style.hasBackground ? nodeRoot.style.background : nodeRoot.theme.surfaceInput
             border.width: ta.activeFocus ? 1.5 : 1
             border.color: ta.activeFocus ? nodeRoot.theme.borderFocus : nodeRoot.theme.border
+            clip: true
 
-            TextArea {
-                id: ta
+            ScrollView {
+                id: taScroll
                 anchors.fill: parent
-                anchors.margins: 8
-                enabled: !nodeRoot.attrBool("disabled", false) && !nodeRoot.effectiveFrozen
-                placeholderText: nodeRoot.attrStr("placeholder", "")
-                placeholderTextColor: nodeRoot.theme.textMuted
-                color: nodeRoot.style.hasColor ? nodeRoot.style.color : nodeRoot.theme.textPrimary
-                wrapMode: TextEdit.Wrap
-                font.pixelSize: nodeRoot.style.hasFontSize ? Number(nodeRoot.style.fontSize) : 13
-                background: null
+                anchors.margins: 4
+                clip: true
+                contentWidth: availableWidth
+                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
 
-                Component.onCompleted: text = parent.incomingVal
-                Connections {
-                    target: ta.parent
-                    function onIncomingValChanged() {
-                        if (!ta.activeFocus && ta.text !== ta.parent.incomingVal) {
-                            ta.text = ta.parent.incomingVal
+                TextArea {
+                    id: ta
+                    property bool syncingFromServer: false
+                    property var unackedTexts: []
+                    width: taScroll.availableWidth
+                    enabled: !nodeRoot.attrBool("disabled", false) && !nodeRoot.effectiveFrozen
+                    placeholderText: nodeRoot.attrStr("placeholder", "")
+                    placeholderTextColor: nodeRoot.theme.textMuted
+                    color: nodeRoot.style.hasColor ? nodeRoot.style.color : nodeRoot.theme.textPrimary
+                    selectionColor: nodeRoot.theme.accent
+                    selectedTextColor: nodeRoot.theme.accentText
+                    wrapMode: TextEdit.Wrap
+                    font.pixelSize: nodeRoot.style.hasFontSize ? Number(nodeRoot.style.fontSize) : 13
+                    padding: 6
+                    background: null
+
+                    function applyServerText(val) {
+                        if (text === val) return
+                        syncingFromServer = true
+                        text = val
+                        syncingFromServer = false
+                    }
+
+                    Component.onCompleted: {
+                        applyServerText(taBox.incomingVal)
+                        unackedTexts = []
+                    }
+                    Connections {
+                        target: taBox
+                        function onIncomingValChanged() {
+                            if (!ta.activeFocus) {
+                                ta.unackedTexts = []
+                                ta.applyServerText(taBox.incomingVal)
+                                return
+                            }
+                            var ackIdx = ta.unackedTexts.indexOf(taBox.incomingVal)
+                            if (ackIdx >= 0) {
+                                ta.unackedTexts = ta.unackedTexts.slice(ackIdx + 1)
+                                return
+                            }
+                            ta.unackedTexts = []
+                            ta.applyServerText(taBox.incomingVal)
                         }
                     }
-                }
-                onTextChanged: {
-                    if (activeFocus && nodeRoot.canDispatchEvents) {
-                        nodeRoot.session.editControl(nodeRoot.nodeId, "text", text)
+                    onTextChanged: {
+                        if (!syncingFromServer && activeFocus && nodeRoot.canDispatchEvents) {
+                            var nextQ = unackedTexts.slice(-31)
+                            nextQ.push(text)
+                            unackedTexts = nextQ
+                            nodeRoot.session.editControl(nodeRoot.nodeId, "text", text)
+                        }
                     }
-                }
-                onActiveFocusChanged: {
-                    if (nodeRoot.canDispatchEvents) {
-                        nodeRoot.session.setFocus(nodeRoot.nodeId, activeFocus)
+                    onActiveFocusChanged: {
+                        if (nodeRoot.canDispatchEvents) {
+                            nodeRoot.session.setFocus(nodeRoot.nodeId, activeFocus)
+                        }
                     }
                 }
             }
@@ -1452,8 +1624,12 @@ QtObject {
             id: sw
             readonly property bool incomingChecked: nodeRoot.attrBool("checked", nodeRoot.attrBool("isOn", false))
             text: nodeRoot.displayText
-            checked: incomingChecked
             enabled: !nodeRoot.attrBool("disabled", false) && !nodeRoot.effectiveFrozen
+
+            Component.onCompleted: checked = incomingChecked
+            onIncomingCheckedChanged: {
+                if (checked !== incomingChecked) checked = incomingChecked
+            }
 
             onToggled: {
                 if (nodeRoot.canDispatchEvents) {
@@ -1505,8 +1681,12 @@ QtObject {
             id: cb
             readonly property bool incomingChecked: nodeRoot.attrBool("checked", false)
             text: nodeRoot.displayText
-            checked: incomingChecked
             enabled: !nodeRoot.attrBool("disabled", false) && !nodeRoot.effectiveFrozen
+
+            Component.onCompleted: checked = incomingChecked
+            onIncomingCheckedChanged: {
+                if (checked !== incomingChecked) checked = incomingChecked
+            }
 
             onToggled: {
                 if (nodeRoot.canDispatchEvents) {
@@ -1554,11 +1734,16 @@ QtObject {
             id: rb
             readonly property bool incomingChecked: nodeRoot.attrBool("checked", false)
             text: nodeRoot.displayText
-            checked: incomingChecked
             autoExclusive: false
             enabled: !nodeRoot.attrBool("disabled", false) && !nodeRoot.effectiveFrozen
 
+            Component.onCompleted: checked = incomingChecked
+            onIncomingCheckedChanged: {
+                if (checked !== incomingChecked) checked = incomingChecked
+            }
+
             onClicked: {
+                checked = true
                 if (nodeRoot.canDispatchEvents) {
                     nodeRoot.session.editControl(nodeRoot.nodeId, "bool", true)
                 }
@@ -1605,10 +1790,17 @@ QtObject {
             from: nodeRoot.attrNum("from", nodeRoot.attrNum("min", 0))
             to: nodeRoot.attrNum("to", nodeRoot.attrNum("max", 100))
             stepSize: nodeRoot.attrNum("stepSize", nodeRoot.attrNum("step", 1))
-            value: nodeRoot.attrNum("value", from)
+            readonly property real incomingValue: nodeRoot.attrNum("value", from)
             enabled: !nodeRoot.attrBool("disabled", false) && !nodeRoot.effectiveFrozen
             implicitWidth: 220
             implicitHeight: 28
+
+            Component.onCompleted: value = incomingValue
+            onIncomingValueChanged: {
+                if (!pressed && Math.abs(value - incomingValue) > 0.0001) {
+                    value = incomingValue
+                }
+            }
 
             onMoved: {
                 if (nodeRoot.canDispatchEvents) {
@@ -1668,8 +1860,13 @@ QtObject {
                 from: Math.round(nodeRoot.attrNum("from", nodeRoot.attrNum("min", 0)))
                 to: Math.round(nodeRoot.attrNum("to", nodeRoot.attrNum("max", 100)))
                 stepSize: Math.max(1, Math.round(nodeRoot.attrNum("stepSize", nodeRoot.attrNum("step", 1))))
-                value: Math.round(nodeRoot.attrNum("value", 0))
+                readonly property int incomingValue: Math.round(nodeRoot.attrNum("value", from))
                 enabled: !nodeRoot.attrBool("disabled", false) && !nodeRoot.effectiveFrozen
+
+                Component.onCompleted: value = incomingValue
+                onIncomingValueChanged: {
+                    if (value !== incomingValue) value = incomingValue
+                }
 
                 onValueModified: {
                     if (nodeRoot.canDispatchEvents) {
@@ -1720,19 +1917,45 @@ QtObject {
         RowLayout {
             readonly property var nodeRoot: (parent && parent.hostNode) ? parent.hostNode : templatesRoot._emptyNode
             readonly property var childModel: (parent && parent.hostChildModel) ? parent.hostChildModel : templatesRoot._emptyModel
+            id: pickerRow
             spacing: 10
-            readonly property var optionItems: {
+
+            property var cachedOptions: []
+            property string lastOptionsKey: ""
+            readonly property string incomingSelection: nodeRoot.attrStr("selection", nodeRoot.attrStr("value", ""))
+            readonly property string computedOptionsKey: {
                 var raw = nodeRoot.attrStr("options", "")
-                if (raw !== "") {
-                    return raw.split(",").map(function(s) { return s.trim() }).filter(function(s) { return s.length > 0 })
-                }
-                var out = []
+                if (raw !== "") return "attr:" + raw
+                var parts = []
                 for (var i = 0; i < childModel.count; ++i) {
                     var info = templatesRoot.childNodeInfoAt(nodeRoot, childModel, i)
-                    if (info && info.displayText) out.push(String(info.displayText))
+                    if (info && info.displayText) parts.push(String(info.displayText))
                 }
-                return out.length > 0 ? out : ["Option 1", "Option 2"]
+                return "kids:" + parts.join("\u001F")
             }
+
+            function refreshOptionsIfChanged() {
+                var key = computedOptionsKey
+                if (key === lastOptionsKey && cachedOptions.length > 0) return
+                lastOptionsKey = key
+                var nextOpts = []
+                var raw = nodeRoot.attrStr("options", "")
+                if (raw !== "") {
+                    nextOpts = raw.split(",").map(function(s) { return s.trim() }).filter(function(s) { return s.length > 0 })
+                } else {
+                    for (var i = 0; i < childModel.count; ++i) {
+                        var info = templatesRoot.childNodeInfoAt(nodeRoot, childModel, i)
+                        if (info && info.displayText) nextOpts.push(String(info.displayText))
+                    }
+                }
+                if (nextOpts.length === 0) nextOpts = ["Option 1", "Option 2"]
+                cachedOptions = nextOpts
+                combo.syncSelection()
+            }
+
+            onComputedOptionsKeyChanged: refreshOptionsIfChanged()
+            onIncomingSelectionChanged: combo.syncSelection()
+            Component.onCompleted: refreshOptionsIfChanged()
 
             Text {
                 visible: nodeRoot.attrStr("label", "") !== ""
@@ -1743,31 +1966,38 @@ QtObject {
 
             ComboBox {
                 id: combo
-                model: parent.optionItems
+                model: pickerRow.cachedOptions
                 enabled: !nodeRoot.attrBool("disabled", false) && !nodeRoot.effectiveFrozen
                 implicitWidth: 180
                 implicitHeight: 36
 
-                Component.onCompleted: syncSelection()
                 function syncSelection() {
-                    var sel = nodeRoot.attrStr("selection", nodeRoot.attrStr("value", ""))
-                    if (sel !== "") {
-                        var idx = model.indexOf(sel)
-                        if (idx >= 0) currentIndex = idx
+                    var sel = pickerRow.incomingSelection
+                    if (sel !== "" && pickerRow.cachedOptions && pickerRow.cachedOptions.length > 0) {
+                        var idx = pickerRow.cachedOptions.indexOf(sel)
+                        if (idx >= 0 && currentIndex !== idx) currentIndex = idx
                     }
                 }
                 onActivated: function(idx) {
-                    if (nodeRoot.canDispatchEvents && idx >= 0 && idx < model.length) {
-                        nodeRoot.session.editControl(nodeRoot.nodeId, "selection", String(model[idx]))
+                    if (nodeRoot.canDispatchEvents && idx >= 0 && idx < pickerRow.cachedOptions.length) {
+                        nodeRoot.session.editControl(nodeRoot.nodeId, "selection", String(pickerRow.cachedOptions[idx]))
                     }
                 }
                 onActiveFocusChanged: {
                     if (nodeRoot.canDispatchEvents) nodeRoot.session.setFocus(nodeRoot.nodeId, activeFocus)
                 }
 
+                indicator: Text {
+                    x: combo.width - width - 10
+                    y: combo.topPadding + (combo.availableHeight - height) / 2
+                    text: "\u25BE"
+                    color: combo.activeFocus ? nodeRoot.theme.accent : nodeRoot.theme.textSecondary
+                    font.pixelSize: 12
+                }
+
                 contentItem: Text {
                     leftPadding: 10
-                    rightPadding: 24
+                    rightPadding: 26
                     text: combo.displayText
                     color: nodeRoot.theme.textPrimary
                     font.pixelSize: 13
@@ -1779,6 +2009,41 @@ QtObject {
                     color: nodeRoot.theme.surfaceInput
                     border.width: combo.activeFocus ? 1.5 : 1
                     border.color: combo.activeFocus ? nodeRoot.theme.borderFocus : nodeRoot.theme.border
+                }
+                delegate: ItemDelegate {
+                    width: combo.width
+                    highlighted: combo.highlightedIndex === index
+                    contentItem: Text {
+                        text: String(modelData)
+                        color: highlighted ? nodeRoot.theme.accent : nodeRoot.theme.textPrimary
+                        font.pixelSize: 13
+                        font.weight: combo.currentIndex === index ? Font.DemiBold : Font.Normal
+                        verticalAlignment: Text.AlignVCenter
+                        elide: Text.ElideRight
+                    }
+                    background: Rectangle {
+                        radius: 6
+                        color: highlighted ? nodeRoot.theme.accentSoft : "transparent"
+                    }
+                }
+                popup: Popup {
+                    y: combo.height + 4
+                    width: combo.width
+                    implicitHeight: Math.min(240, contentItem.implicitHeight + 8)
+                    padding: 4
+                    contentItem: ListView {
+                        clip: true
+                        implicitHeight: contentHeight
+                        model: combo.popup.visible ? combo.delegateModel : null
+                        currentIndex: combo.highlightedIndex
+                        ScrollIndicator.vertical: ScrollIndicator {}
+                    }
+                    background: Rectangle {
+                        radius: 8
+                        color: nodeRoot.theme.surfaceElevated
+                        border.width: 1
+                        border.color: nodeRoot.theme.border
+                    }
                 }
             }
         }
@@ -1819,15 +2084,35 @@ QtObject {
             Menu {
                 id: popupMenu
                 y: menuBtn.height + 4
+                padding: 4
+                background: Rectangle {
+                    implicitWidth: 180
+                    radius: 8
+                    color: nodeRoot.theme.surfaceElevated
+                    border.width: 1
+                    border.color: nodeRoot.theme.border
+                }
                 Repeater {
                     model: childModel
                     delegate: MenuItem {
+                        id: mItem
                         readonly property var childInfo: templatesRoot.childNodeInfoAt(nodeRoot, childModel, index)
                         text: childInfo && childInfo.displayText ? String(childInfo.displayText) : ("Item " + (index + 1))
                         onTriggered: {
                             if (nodeRoot.canDispatchEvents && !model.isStatic && Number(model.childNodeId) > 0) {
                                 nodeRoot.session.activate(model.childNodeId)
                             }
+                        }
+                        contentItem: Text {
+                            text: mItem.text
+                            color: mItem.highlighted ? nodeRoot.theme.accent : nodeRoot.theme.textPrimary
+                            font.pixelSize: 13
+                            verticalAlignment: Text.AlignVCenter
+                            elide: Text.ElideRight
+                        }
+                        background: Rectangle {
+                            radius: 6
+                            color: mItem.highlighted ? nodeRoot.theme.accentSoft : "transparent"
                         }
                     }
                 }
@@ -1849,20 +2134,42 @@ QtObject {
             TextField {
                 id: dpField
                 readonly property string incomingDate: nodeRoot.attrStr("value", nodeRoot.attrStr("selection", "2026-01-01"))
+                property var unackedTexts: []
                 implicitWidth: 150
                 implicitHeight: 36
-                enabled: !nodeRoot.effectiveFrozen
+                enabled: !nodeRoot.attrBool("disabled", false) && !nodeRoot.effectiveFrozen
                 placeholderText: "YYYY-MM-DD"
                 placeholderTextColor: nodeRoot.theme.textMuted
                 color: nodeRoot.theme.textPrimary
+                selectionColor: nodeRoot.theme.accent
+                selectedTextColor: nodeRoot.theme.accentText
                 font.family: "Menlo"
                 font.pixelSize: 12
                 leftPadding: 10
                 rightPadding: 10
-                Component.onCompleted: text = incomingDate
-                onIncomingDateChanged: if (!activeFocus && text !== incomingDate) text = incomingDate
+                Component.onCompleted: {
+                    text = incomingDate
+                    unackedTexts = []
+                }
+                onIncomingDateChanged: {
+                    if (!activeFocus) {
+                        unackedTexts = []
+                        if (text !== incomingDate) text = incomingDate
+                        return
+                    }
+                    var ackIdx = unackedTexts.indexOf(incomingDate)
+                    if (ackIdx >= 0) {
+                        unackedTexts = unackedTexts.slice(ackIdx + 1)
+                        return
+                    }
+                    unackedTexts = []
+                    if (text !== incomingDate) text = incomingDate
+                }
                 onTextEdited: {
                     if (nodeRoot.canDispatchEvents) {
+                        var nextQ = unackedTexts.slice(-31)
+                        nextQ.push(text)
+                        unackedTexts = nextQ
                         nodeRoot.session.editControl(nodeRoot.nodeId, "date", text)
                     }
                 }
@@ -1882,8 +2189,14 @@ QtObject {
             readonly property var childModel: (parent && parent.hostChildModel) ? parent.hostChildModel : templatesRoot._emptyModel
             id: cpRow
             spacing: 10
-            property string currentHex: nodeRoot.attrStr("value", nodeRoot.attrStr("selection", "#7aa2f7"))
+            readonly property string incomingHex: nodeRoot.attrStr("value", nodeRoot.attrStr("selection", "#7aa2f7"))
+            property string currentHex: "#7aa2f7"
             readonly property var presets: ["#7aa2f7", "#9ece6a", "#e0af68", "#f7768e", "#bb9af7", "#7dcfff"]
+
+            Component.onCompleted: currentHex = incomingHex
+            onIncomingHexChanged: {
+                if (currentHex !== incomingHex) currentHex = incomingHex
+            }
 
             Text {
                 visible: nodeRoot.attrStr("label", "") !== ""
@@ -2095,8 +2408,14 @@ QtObject {
             readonly property var nodeRoot: (parent && parent.hostNode) ? parent.hostNode : templatesRoot._emptyNode
             readonly property var childModel: (parent && parent.hostChildModel) ? parent.hostChildModel : templatesRoot._emptyModel
             id: tvCol
-            property int activeIdx: Math.max(0, Math.round(nodeRoot.attrNum("currentIndex", 0)))
+            readonly property int incomingIdx: Math.max(0, Math.round(nodeRoot.attrNum("currentIndex", nodeRoot.attrNum("selection", 0))))
+            property int activeIdx: 0
             spacing: 10
+
+            Component.onCompleted: activeIdx = incomingIdx
+            onIncomingIdxChanged: {
+                if (activeIdx !== incomingIdx) activeIdx = incomingIdx
+            }
 
             RowLayout {
                 spacing: 6
@@ -2177,14 +2496,28 @@ QtObject {
             }
 
             contentItem: Item {
+                id: pbTrack
                 implicitHeight: 8
+                clip: true
                 Rectangle {
-                    width: pb.indeterminate ? parent.width * 0.35 : pb.visualPosition * parent.width
+                    id: pbFill
+                    property real indetProgress: 0.0
+                    x: pb.indeterminate ? (-width + (pbTrack.width + width) * indetProgress) : 0
+                    width: pb.indeterminate ? Math.max(24, pbTrack.width * 0.35) : pb.visualPosition * pbTrack.width
                     height: parent.height
                     radius: 4
                     color: nodeRoot.style.hasColor ? nodeRoot.style.color : nodeRoot.theme.accent
+
+                    NumberAnimation on indetProgress {
+                        from: 0.0
+                        to: 1.0
+                        duration: 1350
+                        loops: Animation.Infinite
+                        easing.type: Easing.InOutQuad
+                        running: pb.indeterminate && pb.visible && !nodeRoot.reducedMotion
+                    }
                     Behavior on width {
-                        enabled: !nodeRoot.reducedMotion
+                        enabled: !pb.indeterminate && !nodeRoot.reducedMotion
                         NumberAnimation { duration: nodeRoot.reducedMotion ? 0 : 220; easing.type: Easing.OutCubic }
                     }
                 }
@@ -2253,13 +2586,17 @@ QtObject {
 
             Image {
                 id: img
+                readonly property real dpr: Screen.devicePixelRatio > 0 ? Screen.devicePixelRatio : 1.0
                 anchors.fill: parent
                 source: imgBox.isSimulated404 ? "" : imgBox.imgSrc
+                sourceSize.width: Math.max(1, Math.round((width > 0 ? width : imgBox.implicitWidth) * dpr))
+                sourceSize.height: Math.max(1, Math.round((height > 0 ? height : imgBox.implicitHeight) * dpr))
                 fillMode: nodeRoot.style.contentMode === "fit"
                           ? Image.PreserveAspectFit
                           : (nodeRoot.style.contentMode === "stretch" ? Image.Stretch : Image.PreserveAspectCrop)
-                asynchronous: false
+                asynchronous: true
                 smooth: true
+                mipmap: true
                 visible: !imgBox.isSimulated404 && status === Image.Ready
             }
 
@@ -2373,11 +2710,16 @@ QtObject {
                 clip: true
 
                 Image {
+                    readonly property real dpr: Screen.devicePixelRatio > 0 ? Screen.devicePixelRatio : 1.0
                     anchors.fill: parent
-                    visible: asyncHost.currentPhase === "success" && asyncHost.resolvedSource !== ""
+                    visible: asyncHost.currentPhase === "success" && asyncHost.resolvedSource !== "" && asyncHost.successSlotIdx < 0
                     source: asyncHost.resolvedSource
+                    sourceSize.width: Math.max(1, Math.round((width > 0 ? width : asyncHost.implicitWidth) * dpr))
+                    sourceSize.height: Math.max(1, Math.round((height > 0 ? height : asyncHost.implicitHeight) * dpr))
                     fillMode: nodeRoot.style.contentMode === "fit" ? Image.PreserveAspectFit : Image.PreserveAspectCrop
+                    asynchronous: true
                     smooth: true
+                    mipmap: true
                 }
 
                 // Default empty / loading visual when no phase.empty slot provided
@@ -2789,15 +3131,24 @@ QtObject {
             implicitWidth: 0
             implicitHeight: 0
 
+            function syncOpenState() {
+                if (isOpen) {
+                    if (!popup.opened) popup.open()
+                } else {
+                    if (popup.opened || popup.visible) popup.close()
+                }
+            }
+            onIsOpenChanged: syncOpenState()
+            Component.onCompleted: if (isOpen) syncOpenState()
+
             Popup {
                 id: popup
-                parent: Overlay.overlay
+                parent: modalHolder.Overlay.overlay ? modalHolder.Overlay.overlay : modalHolder
                 anchors.centerIn: parent
                 modal: true
                 focus: true
                 closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
-                visible: modalHolder.isOpen
-                width: Math.min(480, (parent ? parent.width : 640) - 48)
+                width: Math.min(480, Math.max(260, (parent ? parent.width : 640) - 48))
                 padding: 20
 
                 onClosed: {

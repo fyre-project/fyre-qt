@@ -5,7 +5,6 @@
 #include <QElapsedTimer>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QRegularExpression>
 
 #include <algorithm>
 #include <cmath>
@@ -58,6 +57,349 @@ std::optional<RenderOp> buildAttrOpForElement(
         return std::nullopt;
     }
     return RenderOp::setAttribute(el->id, attrName, attrValue);
+}
+
+void appendHtmlEscaped(QString& out, QStringView text) {
+    for (const QChar ch : text) {
+        switch (ch.unicode()) {
+        case '&':
+            out.append(QLatin1StringView("&amp;"));
+            break;
+        case '<':
+            out.append(QLatin1StringView("&lt;"));
+            break;
+        case '>':
+            out.append(QLatin1StringView("&gt;"));
+            break;
+        case '"':
+            out.append(QLatin1StringView("&quot;"));
+            break;
+        default:
+            out.append(ch);
+            break;
+        }
+    }
+}
+
+void appendHighlightedSpan(QString& out, QStringView style, QStringView rawText) {
+    if (rawText.isEmpty()) {
+        return;
+    }
+    out.append(QLatin1StringView("<span style=\""));
+    out.append(style);
+    out.append(QLatin1StringView("\">"));
+    appendHtmlEscaped(out, rawText);
+    out.append(QLatin1StringView("</span>"));
+}
+
+bool isVmlNameStart(QChar ch) {
+    return ch.isLetter() || ch == u'_' || ch == u':';
+}
+
+bool isVmlNameChar(QChar ch) {
+    return ch.isLetterOrNumber() || ch == u'_' || ch == u'-' || ch == u':' || ch == u'.';
+}
+
+bool isIdentStart(QChar ch) {
+    return ch.isLetter() || ch == u'_';
+}
+
+bool isIdentChar(QChar ch) {
+    return ch.isLetterOrNumber() || ch == u'_' || ch == u'-';
+}
+
+QString highlightVmlSinglePass(
+    QStringView src,
+    const QString& cTag,
+    const QString& cAttr,
+    const QString& cStr,
+    const QString& cKw,
+    const QString& cMuted) {
+    const QString tagStyle = QStringLiteral("color:%1;font-weight:600").arg(cTag);
+    const QString attrStyle = QStringLiteral("color:%1").arg(cAttr);
+    const QString strStyle = QStringLiteral("color:%1").arg(cStr);
+    const QString kwStyle = QStringLiteral("color:%1;font-weight:600").arg(cKw);
+    const QString mutedStyle = QStringLiteral("color:%1").arg(cMuted);
+
+    QString out;
+    out.reserve(src.size() * 2);
+
+    const qsizetype n = src.size();
+    qsizetype i = 0;
+    while (i < n) {
+        if (src[i] != u'<') {
+            const qsizetype start = i;
+            while (i < n && src[i] != u'<') {
+                ++i;
+            }
+            appendHtmlEscaped(out, src.mid(start, i - start));
+            continue;
+        }
+
+        // XML comment: <!-- ... -->
+        if (src.mid(i).startsWith(QLatin1StringView("<!--"))) {
+            const qsizetype end = src.indexOf(QLatin1StringView("-->"), i + 4);
+            const qsizetype stop = (end >= 0) ? (end + 3) : n;
+            appendHighlightedSpan(out, mutedStyle, src.mid(i, stop - i));
+            i = stop;
+            continue;
+        }
+
+        // CDATA section: <![CDATA[ ... ]]>
+        if (src.mid(i).startsWith(QLatin1StringView("<![CDATA["))) {
+            appendHighlightedSpan(out, mutedStyle, src.mid(i, 9));
+            i += 9;
+            const qsizetype end = src.indexOf(QLatin1StringView("]]>"), i);
+            if (end >= 0) {
+                appendHtmlEscaped(out, src.mid(i, end - i));
+                appendHighlightedSpan(out, mutedStyle, src.mid(end, 3));
+                i = end + 3;
+            } else {
+                appendHtmlEscaped(out, src.mid(i));
+                i = n;
+            }
+            continue;
+        }
+
+        // Doctype / declaration: <!doctype ...>
+        if (i + 1 < n && src[i + 1] == u'!') {
+            const qsizetype end = src.indexOf(u'>', i + 2);
+            const qsizetype stop = (end >= 0) ? (end + 1) : n;
+            appendHighlightedSpan(out, kwStyle, src.mid(i, stop - i));
+            i = stop;
+            continue;
+        }
+
+        // Processing instruction: <? ... ?>
+        if (i + 1 < n && src[i + 1] == u'?') {
+            const qsizetype end = src.indexOf(QLatin1StringView("?>"), i + 2);
+            const qsizetype stop = (end >= 0) ? (end + 2) : n;
+            appendHighlightedSpan(out, mutedStyle, src.mid(i, stop - i));
+            i = stop;
+            continue;
+        }
+
+        // Opening or closing element tag: <Tag attr="val"> or </Tag>
+        if (i + 1 < n && src[i + 1] == u'/') {
+            out.append(QLatin1StringView("&lt;/"));
+            i += 2;
+        } else {
+            out.append(QLatin1StringView("&lt;"));
+            ++i;
+        }
+
+        if (i < n && isVmlNameStart(src[i])) {
+            const qsizetype nameStart = i;
+            while (i < n && isVmlNameChar(src[i])) {
+                ++i;
+            }
+            appendHighlightedSpan(out, tagStyle, src.mid(nameStart, i - nameStart));
+        }
+
+        // Parse attributes cleanly until '>'
+        while (i < n) {
+            const QChar ch = src[i];
+            if (ch == u'>') {
+                out.append(QLatin1StringView("&gt;"));
+                ++i;
+                break;
+            }
+            if (ch == u'/' && i + 1 < n && src[i + 1] == u'>') {
+                out.append(QLatin1StringView("/&gt;"));
+                i += 2;
+                break;
+            }
+            if (ch.isSpace()) {
+                out.append(ch);
+                ++i;
+                continue;
+            }
+            if (isVmlNameStart(ch)) {
+                const qsizetype attrStart = i;
+                while (i < n && isVmlNameChar(src[i])) {
+                    ++i;
+                }
+                appendHighlightedSpan(out, attrStyle, src.mid(attrStart, i - attrStart));
+                continue;
+            }
+            if (ch == u'=') {
+                out.append(u'=');
+                ++i;
+                continue;
+            }
+            if (ch == u'"' || ch == u'\'') {
+                const QChar quote = ch;
+                const qsizetype strStart = i++;
+                while (i < n && src[i] != quote) {
+                    ++i;
+                }
+                if (i < n) {
+                    ++i;
+                }
+                appendHighlightedSpan(out, strStyle, src.mid(strStart, i - strStart));
+                continue;
+            }
+            appendHtmlEscaped(out, src.mid(i, 1));
+            ++i;
+        }
+    }
+
+    return out;
+}
+
+QString highlightVssSinglePass(
+    QStringView src,
+    const QString& cAttr,
+    const QString& cStr,
+    const QString& cKw,
+    const QString& cMuted) {
+    const QString attrStyle = QStringLiteral("color:%1").arg(cAttr);
+    const QString strStyle = QStringLiteral("color:%1").arg(cStr);
+    const QString kwStyle = QStringLiteral("color:%1;font-weight:600").arg(cKw);
+    const QString mutedStyle = QStringLiteral("color:%1").arg(cMuted);
+
+    QString out;
+    out.reserve(src.size() * 2);
+
+    const qsizetype n = src.size();
+    qsizetype i = 0;
+    while (i < n) {
+        const QChar ch = src[i];
+        if (ch == u'/' && i + 1 < n && src[i + 1] == u'*') {
+            const qsizetype end = src.indexOf(QLatin1StringView("*/"), i + 2);
+            const qsizetype stop = (end >= 0) ? (end + 2) : n;
+            appendHighlightedSpan(out, mutedStyle, src.mid(i, stop - i));
+            i = stop;
+            continue;
+        }
+        if (ch == u'/' && i + 1 < n && src[i + 1] == u'/') {
+            const qsizetype end = src.indexOf(u'\n', i + 2);
+            const qsizetype stop = (end >= 0) ? end : n;
+            appendHighlightedSpan(out, mutedStyle, src.mid(i, stop - i));
+            i = stop;
+            continue;
+        }
+        if (ch == u'"' || ch == u'\'') {
+            const QChar quote = ch;
+            const qsizetype start = i++;
+            while (i < n) {
+                if (src[i] == u'\\' && i + 1 < n) {
+                    i += 2;
+                    continue;
+                }
+                if (src[i] == quote) {
+                    ++i;
+                    break;
+                }
+                ++i;
+            }
+            appendHighlightedSpan(out, strStyle, src.mid(start, i - start));
+            continue;
+        }
+        if (ch == u'@' && i + 1 < n && src[i + 1].isLetter()) {
+            const qsizetype start = i++;
+            while (i < n && (src[i].isLetter() || src[i] == u'-')) {
+                ++i;
+            }
+            appendHighlightedSpan(out, kwStyle, src.mid(start, i - start));
+            continue;
+        }
+        if (ch == u'-' && i + 2 < n && src[i + 1] == u'-' && isIdentChar(src[i + 2])) {
+            const qsizetype start = i;
+            i += 2;
+            while (i < n && isIdentChar(src[i])) {
+                ++i;
+            }
+            appendHighlightedSpan(out, attrStyle, src.mid(start, i - start));
+            continue;
+        }
+        if (isIdentStart(ch)) {
+            const qsizetype start = i++;
+            while (i < n && isIdentChar(src[i])) {
+                ++i;
+            }
+            if (i < n && src[i] == u'(') {
+                appendHighlightedSpan(out, attrStyle, src.mid(start, i - start));
+            } else {
+                appendHtmlEscaped(out, src.mid(start, i - start));
+            }
+            continue;
+        }
+        appendHtmlEscaped(out, src.mid(i, 1));
+        ++i;
+    }
+
+    return out;
+}
+
+QString highlightJsonSinglePass(
+    QStringView src,
+    const QString& cTag,
+    const QString& cAttr,
+    const QString& cStr,
+    const QString& cKw) {
+    const QString tagStyle = QStringLiteral("color:%1").arg(cTag);
+    const QString attrStyle = QStringLiteral("color:%1").arg(cAttr);
+    const QString strStyle = QStringLiteral("color:%1").arg(cStr);
+    const QString kwStyle = QStringLiteral("color:%1;font-weight:600").arg(cKw);
+
+    QString out;
+    out.reserve(src.size() * 2);
+
+    const qsizetype n = src.size();
+    qsizetype i = 0;
+    while (i < n) {
+        const QChar ch = src[i];
+        if (ch == u'"') {
+            const qsizetype start = i++;
+            while (i < n) {
+                if (src[i] == u'\\' && i + 1 < n) {
+                    i += 2;
+                    continue;
+                }
+                if (src[i] == u'"') {
+                    ++i;
+                    break;
+                }
+                ++i;
+            }
+            qsizetype peek = i;
+            while (peek < n && src[peek].isSpace()) {
+                ++peek;
+            }
+            const bool isKey = (peek < n && src[peek] == u':');
+            appendHighlightedSpan(out, isKey ? attrStyle : strStyle, src.mid(start, i - start));
+            continue;
+        }
+        if (ch.isLetter()) {
+            const qsizetype start = i++;
+            while (i < n && src[i].isLetter()) {
+                ++i;
+            }
+            const QStringView word = src.mid(start, i - start);
+            if (word == QLatin1StringView("true")
+                || word == QLatin1StringView("false")
+                || word == QLatin1StringView("null")) {
+                appendHighlightedSpan(out, kwStyle, word);
+            } else {
+                appendHtmlEscaped(out, word);
+            }
+            continue;
+        }
+        if (ch.isDigit() || (ch == u'-' && i + 1 < n && src[i + 1].isDigit())) {
+            const qsizetype start = i++;
+            while (i < n && (src[i].isDigit() || src[i] == u'.' || src[i] == u'e'
+                             || src[i] == u'E' || src[i] == u'+' || src[i] == u'-')) {
+                ++i;
+            }
+            appendHighlightedSpan(out, tagStyle, src.mid(start, i - start));
+            continue;
+        }
+        appendHtmlEscaped(out, src.mid(i, 1));
+        ++i;
+    }
+
+    return out;
 }
 
 } // namespace
@@ -206,6 +548,8 @@ void ShowcaseController::selectRoute(const QString& path) {
         syncCounterNodes();
     } else if (path == QLatin1StringView("/vss")) {
         syncVssDemoNodes();
+    } else if (path == QLatin1StringView("/controls")) {
+        syncControlsButtons();
     } else if (path == QLatin1StringView("/forms")) {
         syncFormSummary();
     } else if (path == QLatin1StringView("/indicators")) {
@@ -214,6 +558,8 @@ void ShowcaseController::selectRoute(const QString& path) {
         syncCollectionFilter();
     } else if (path == QLatin1StringView("/animations")) {
         syncAnimationNodes();
+    } else if (path == QLatin1StringView("/graphics")) {
+        syncGraphicsControls();
     }
 
     emit activeRouteChanged();
@@ -304,17 +650,27 @@ void ShowcaseController::simulateLifecycleState(const QString& state) {
     const auto tabId = static_cast<fyre::bridge::TabId>(m_session->tabId());
 
     if (s == QLatin1StringView("online")) {
-        m_host->setSimulatedOffline(false);
-        m_host->clearAllSimulatedStatusOverrides();
         setSimulatedOffline(false);
-        m_host->reload(tabId);
+        m_host->clearAllSimulatedStatusOverrides();
+        const QString curPath = m_host->currentPath(tabId);
+        if (curPath == QLatin1StringView("/lifecycle/error-503")
+            || curPath == QLatin1StringView("/lifecycle/uncached")) {
+            if (m_host->canGoBack(tabId)) {
+                m_host->goBack(tabId);
+            } else {
+                m_host->navigate(tabId, QStringLiteral("/lifecycle"));
+            }
+        } else {
+            m_host->reload(tabId);
+        }
     } else if (s == QLatin1StringView("offline")) {
         setSimulatedOffline(true);
         m_host->navigate(tabId, QStringLiteral("/lifecycle/uncached"));
     } else if (s == QLatin1StringView("connecting")) {
         m_host->simulateConnectionState(tabId, fyre::bridge::ConnectionState::Connecting);
     } else if (s == QLatin1StringView("error-503")) {
-        m_host->setSimulatedOffline(false);
+        setSimulatedOffline(false);
+        m_host->setSimulatedStatusOverride(QStringLiteral("/lifecycle/error-503"), 503);
         m_host->navigate(tabId, QStringLiteral("/lifecycle/error-503"));
     } else if (s == QLatin1StringView("launch")) {
         m_host->simulateConnectionState(tabId, fyre::bridge::ConnectionState::Launch);
@@ -351,35 +707,22 @@ QString ShowcaseController::highlightSourceHtml(const QString& source, const QSt
     const QString cAttr = pal.value(QStringLiteral("info"), QStringLiteral("#7dcfff")).toString();
     const QString cStr = pal.value(QStringLiteral("success"), QStringLiteral("#9ece6a")).toString();
     const QString cKw = pal.value(QStringLiteral("warning"), QStringLiteral("#e0af68")).toString();
-    const QString cMuted = pal.value(QStringLiteral("textMuted"), QStringLiteral("#565f89")).toString();
+    const QString cMuted = pal.value(QStringLiteral("textMuted"), QStringLiteral("#8c97be")).toString();
 
-    QString escaped = source.toHtmlEscaped();
     const QString k = kind.trimmed().toLower();
+    QString highlighted;
     if (k == QLatin1StringView("vml")) {
-        // Highlight strings first, then attributes, then tag names
-        static const QRegularExpression kStrRe(QStringLiteral("&quot;[^&]*?&quot;"));
-        escaped.replace(kStrRe, QStringLiteral("<span style=\"color:%1\">\\0</span>").arg(cStr));
-        static const QRegularExpression kTagRe(QStringLiteral("(&lt;/?)([A-Za-z][A-Za-z0-9_-]*)"));
-        escaped.replace(kTagRe, QStringLiteral("\\1<span style=\"color:%1;font-weight:600\">\\2</span>").arg(cTag));
-        static const QRegularExpression kAttrRe(QStringLiteral("\\b([a-zA-Z_:][a-zA-Z0-9_:-]*)(=)"));
-        escaped.replace(kAttrRe, QStringLiteral("<span style=\"color:%1\">\\1</span>\\2").arg(cAttr));
+        highlighted = highlightVmlSinglePass(source, cTag, cAttr, cStr, cKw, cMuted);
     } else if (k == QLatin1StringView("vss")) {
-        static const QRegularExpression kCommentRe(QStringLiteral("/\\*.*?\\*/"), QRegularExpression::DotMatchesEverythingOption);
-        escaped.replace(kCommentRe, QStringLiteral("<span style=\"color:%1\">\\0</span>").arg(cMuted));
-        static const QRegularExpression kAtRuleRe(QStringLiteral("@[a-zA-Z-]+"));
-        escaped.replace(kAtRuleRe, QStringLiteral("<span style=\"color:%1;font-weight:600\">\\0</span>").arg(cKw));
-        static const QRegularExpression kModRe(QStringLiteral("\\b([a-zA-Z_][a-zA-Z0-9_-]*)\\("));
-        escaped.replace(kModRe, QStringLiteral("<span style=\"color:%1\">\\1</span>(").arg(cAttr));
-        static const QRegularExpression kStrRe(QStringLiteral("&quot;[^&]*?&quot;"));
-        escaped.replace(kStrRe, QStringLiteral("<span style=\"color:%1\">\\0</span>").arg(cStr));
+        highlighted = highlightVssSinglePass(source, cAttr, cStr, cKw, cMuted);
     } else if (k == QLatin1StringView("json")) {
-        static const QRegularExpression kKeyRe(QStringLiteral("(&quot;[^&]+?&quot;)(\\s*:)"));
-        escaped.replace(kKeyRe, QStringLiteral("<span style=\"color:%1\">\\1</span>\\2").arg(cAttr));
-        static const QRegularExpression kValStrRe(QStringLiteral("(:\\s*)(&quot;[^&]*?&quot;)"));
-        escaped.replace(kValStrRe, QStringLiteral("\\1<span style=\"color:%1\">\\2</span>").arg(cStr));
+        highlighted = highlightJsonSinglePass(source, cTag, cAttr, cStr, cKw);
+    } else {
+        appendHtmlEscaped(highlighted, source);
     }
 
-    return QStringLiteral("<pre style=\"margin:0;white-space:pre;font-family:Menlo,monospace;\">%1</pre>").arg(escaped);
+    return QStringLiteral("<pre style=\"margin:0;white-space:pre;font-family:Menlo,monospace;\">%1</pre>")
+        .arg(highlighted);
 }
 
 bool ShowcaseController::copySourceToClipboard(const QString& text) const {
@@ -396,6 +739,58 @@ bool ShowcaseController::copySourceToClipboard(const QString& text) const {
 void ShowcaseController::syncDesktopNativeRoute() {
     if (m_session != nullptr && m_activeRoutePath == QLatin1StringView("/desktop-native")) {
         m_host->reload(static_cast<fyre::bridge::TabId>(m_session->tabId()));
+    }
+}
+
+void ShowcaseController::syncGraphicsControls() {
+    if (m_session == nullptr) {
+        return;
+    }
+    const auto& store = m_session->store();
+    QVector<RenderOp> ops;
+
+    if (auto op = buildAttrOpForElement(store, u"gfx-picker", QStringLiteral("selection"), m_gfxRenderer)) {
+        ops.append(*op);
+    }
+    if (auto op = buildAttrOpForElement(store, u"gfx-date", QStringLiteral("value"), m_gfxDate)) {
+        ops.append(*op);
+    }
+    if (auto op = buildAttrOpForElement(store, u"gfx-color", QStringLiteral("value"), m_gfxColor)) {
+        ops.append(*op);
+    }
+    if (auto op = buildAttrOpForElement(store, u"gfx-stepper", QStringLiteral("value"), QString::number(m_gfxWorkers))) {
+        ops.append(*op);
+    }
+    const QString summary = QStringLiteral("renderer=%1 | date=%2 | swatch=%3 | workers=%4")
+                                .arg(m_gfxRenderer, m_gfxDate, m_gfxColor)
+                                .arg(m_gfxWorkers);
+    if (auto op = buildTextOpForElement(store, u"gfx-controls-echo", summary)) {
+        ops.append(*op);
+    }
+    if (!ops.isEmpty()) {
+        m_host->emitOps(static_cast<fyre::bridge::TabId>(m_session->tabId()), ops);
+    }
+}
+
+void ShowcaseController::syncControlsButtons() {
+    if (m_session == nullptr) {
+        return;
+    }
+    const auto& store = m_session->store();
+    QVector<RenderOp> ops;
+
+    if (auto op = buildTextOpForElement(
+            store, u"ctrl-btn-badge", QStringLiteral("%1 CLICKS").arg(m_controlsBtnClicks))) {
+        ops.append(*op);
+    }
+    const QString status = m_controlsBtnClicks > 0
+        ? QStringLiteral("Last activated: %1 (%2 total)").arg(m_controlsLastBtn).arg(m_controlsBtnClicks)
+        : QStringLiteral("Click any button variant to dispatch Activate.");
+    if (auto op = buildTextOpForElement(store, u"ctrl-btn-status", status)) {
+        ops.append(*op);
+    }
+    if (!ops.isEmpty()) {
+        m_host->emitOps(static_cast<fyre::bridge::TabId>(m_session->tabId()), ops);
     }
 }
 
@@ -796,25 +1191,46 @@ void ShowcaseController::handleLifecycleAction(const QString& action) {
     const auto tabId = static_cast<fyre::bridge::TabId>(m_session->tabId());
 
     if (action == QLatin1StringView("retry") || action == QLatin1StringView("reload")) {
-        m_host->setSimulatedOffline(false);
+        setSimulatedOffline(false);
         m_host->clearAllSimulatedStatusOverrides();
-        emit lifecycleStateChanged();
         m_host->navigate(tabId, QStringLiteral("/lifecycle"));
         emitTextUpdate(u"lifecycle-status-badge", QStringLiteral("RECOVERED"));
         emitTextUpdate(u"lifecycle-detail-text", QStringLiteral("Local Retry succeeded — restored online /lifecycle cleanly."));
     } else if (action == QLatin1StringView("back")) {
-        m_host->setSimulatedOffline(false);
+        setSimulatedOffline(false);
         m_host->clearAllSimulatedStatusOverrides();
-        emit lifecycleStateChanged();
         if (m_host->canGoBack(tabId)) {
             m_host->goBack(tabId);
+            const QString afterBack = m_host->currentPath(tabId);
+            if (afterBack == QLatin1StringView("/lifecycle/error-503")
+                || afterBack == QLatin1StringView("/lifecycle/uncached")) {
+                m_host->navigate(tabId, QStringLiteral("/lifecycle"));
+            }
         } else {
             m_host->navigate(tabId, QStringLiteral("/lifecycle"));
         }
     } else if (action == QLatin1StringView("dismiss")) {
-        m_host->setSimulatedOffline(false);
-        emit lifecycleStateChanged();
-        m_host->reload(tabId);
+        setSimulatedOffline(false);
+        m_host->clearAllSimulatedStatusOverrides();
+        const QString curPath = m_host->currentPath(tabId);
+        const bool isBrokenOrFallback =
+            curPath == QLatin1StringView("/lifecycle/error-503")
+            || curPath == QLatin1StringView("/lifecycle/uncached")
+            || m_host->lastLifecycleTemplate(tabId).has_value();
+        if (isBrokenOrFallback) {
+            if (m_host->canGoBack(tabId)) {
+                m_host->goBack(tabId);
+                const QString afterBack = m_host->currentPath(tabId);
+                if (afterBack == QLatin1StringView("/lifecycle/error-503")
+                    || afterBack == QLatin1StringView("/lifecycle/uncached")) {
+                    m_host->navigate(tabId, QStringLiteral("/lifecycle"));
+                }
+            } else {
+                m_host->navigate(tabId, QStringLiteral("/lifecycle"));
+            }
+        } else {
+            m_host->reload(tabId);
+        }
     }
 }
 
@@ -868,6 +1284,21 @@ void ShowcaseController::handleInputEvent(const InputEvent& event) {
         } else if (htmlId == QLatin1StringView("form-threads")) {
             m_formThreads = static_cast<int>(std::lround(event.controlState->numberValue().value_or(4.0)));
             syncFormSummary();
+        } else if (htmlId == QLatin1StringView("gfx-picker")) {
+            m_gfxRenderer = event.controlState->textValue().value_or(m_gfxRenderer);
+            syncGraphicsControls();
+        } else if (htmlId == QLatin1StringView("gfx-date")) {
+            m_gfxDate = event.controlState->textValue().value_or(m_gfxDate);
+            syncGraphicsControls();
+        } else if (htmlId == QLatin1StringView("gfx-color")) {
+            m_gfxColor = event.controlState->textValue().value_or(m_gfxColor);
+            syncGraphicsControls();
+        } else if (htmlId == QLatin1StringView("gfx-stepper")) {
+            m_gfxWorkers = std::clamp(
+                static_cast<int>(std::lround(event.controlState->numberValue().value_or(4.0))),
+                1,
+                16);
+            syncGraphicsControls();
         }
         return;
     }
@@ -940,7 +1371,27 @@ void ShowcaseController::handleInputEvent(const InputEvent& event) {
         emitTextUpdate(u"font-registry-badge", QStringLiteral("LOADED: 0"));
     }
     // --- 5. /controls ---
-    else if (htmlId == QLatin1StringView("controls-open-alert")) {
+    else if (htmlId == QLatin1StringView("ctrl-btn-primary")) {
+        ++m_controlsBtnClicks;
+        m_controlsLastBtn = QStringLiteral("Primary Button");
+        syncControlsButtons();
+    } else if (htmlId == QLatin1StringView("ctrl-btn-tonal")) {
+        ++m_controlsBtnClicks;
+        m_controlsLastBtn = QStringLiteral("Tonal Button");
+        syncControlsButtons();
+    } else if (htmlId == QLatin1StringView("ctrl-btn-outlined")) {
+        ++m_controlsBtnClicks;
+        m_controlsLastBtn = QStringLiteral("Outlined Button");
+        syncControlsButtons();
+    } else if (htmlId == QLatin1StringView("ctrl-btn-text")) {
+        ++m_controlsBtnClicks;
+        m_controlsLastBtn = QStringLiteral("Text Button");
+        syncControlsButtons();
+    } else if (htmlId == QLatin1StringView("ctrl-btn-icon")) {
+        ++m_controlsBtnClicks;
+        m_controlsLastBtn = QStringLiteral("Icon Button");
+        syncControlsButtons();
+    } else if (htmlId == QLatin1StringView("controls-open-alert")) {
         m_host->requestDialog(
             tabId,
             DialogKind::Alert,
@@ -1077,27 +1528,23 @@ void ShowcaseController::handleInputEvent(const InputEvent& event) {
     }
     // --- 13. /lifecycle ---
     else if (htmlId == QLatin1StringView("lc-go-online")) {
-        m_host->setSimulatedOffline(false);
+        setSimulatedOffline(false);
         m_host->clearAllSimulatedStatusOverrides();
-        emit lifecycleStateChanged();
         m_host->navigate(tabId, QStringLiteral("/lifecycle"));
         emitTextUpdate(u"lifecycle-status-badge", QStringLiteral("ONLINE"));
         emitTextUpdate(u"lifecycle-detail-text", QStringLiteral("Connection online — live documents streaming normally."));
     } else if (htmlId == QLatin1StringView("lc-offline-hit")) {
-        m_host->setSimulatedOffline(true);
-        emit lifecycleStateChanged();
+        setSimulatedOffline(true);
         m_host->reload(tabId);
         emitTextUpdate(u"lifecycle-status-badge", QStringLiteral("OFFLINE • CACHE HIT"));
         emitAttributeUpdate(u"lifecycle-status-badge", QStringLiteral("variant"), QStringLiteral("info"));
         emitTextUpdate(u"lifecycle-detail-text", QStringLiteral("Served /lifecycle directly from PWA offline cache with zero interruption!"));
     } else if (htmlId == QLatin1StringView("lc-offline-miss")) {
-        m_host->setSimulatedOffline(true);
-        emit lifecycleStateChanged();
+        setSimulatedOffline(true);
         m_host->navigate(tabId, QStringLiteral("/lifecycle/uncached"));
     } else if (htmlId == QLatin1StringView("lc-http-503")) {
-        m_host->setSimulatedOffline(false);
+        setSimulatedOffline(false);
         m_host->setSimulatedStatusOverride(QStringLiteral("/lifecycle/error-503"), 503);
-        emit lifecycleStateChanged();
         m_host->navigate(tabId, QStringLiteral("/lifecycle/error-503"));
     }
     // --- 14. /resiliency ---

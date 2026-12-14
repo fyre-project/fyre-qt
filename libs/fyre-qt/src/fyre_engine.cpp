@@ -10,6 +10,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonParseError>
+#include <QTimer>
 
 #include <algorithm>
 #include <cmath>
@@ -78,9 +79,18 @@ FyreTabSession::FyreTabSession(
     , m_fontRegistry(fontRegistry)
     , m_imageLoader(imageLoader != nullptr ? imageLoader : &FyreImageLoader::shared())
     , m_store(elementRegistry)
+    , m_layoutNotifyTimer(new QTimer(this))
     , m_navigation(new FyreNavigationCoordinator(this)) {
     m_activeDialog.insert(QStringLiteral("active"), false);
     m_lifecycleTemplateVariant.insert(QStringLiteral("active"), false);
+    m_layoutNotifyTimer->setSingleShot(true);
+    m_layoutNotifyTimer->setInterval(0);
+    connect(m_layoutNotifyTimer, &QTimer::timeout, this, [this]() {
+        if (m_host != nullptr && m_isActiveTab) {
+            m_host->notifyLayoutUpdated(m_tabId);
+        }
+        emit geometryUpdated();
+    });
 
     if (m_fontRegistry != nullptr) {
         connect(m_fontRegistry, &FyreFontRegistry::fontLoaded, this,
@@ -156,6 +166,10 @@ qulonglong FyreTabSession::rootNodeId() const {
     return m_store.rootId().has_value() ? static_cast<qulonglong>(*m_store.rootId()) : 0ULL;
 }
 
+QVariantMap FyreTabSession::rootNodeVariant() const {
+    return m_store.serializeRoot(m_lifecycleContext, m_fontRegistry.data());
+}
+
 qulonglong FyreTabSession::focusedNodeId() const {
     return m_store.focusedNodeId().has_value() ? static_cast<qulonglong>(*m_store.focusedNodeId()) : 0ULL;
 }
@@ -207,6 +221,31 @@ bool FyreTabSession::isOffline() const {
     }
     const ConnectionState cs = m_host->connectionState();
     return cs == ConnectionState::Disconnected;
+}
+
+void FyreTabSession::setActiveTabFlag(bool active) {
+    if (m_isActiveTab == active) {
+        return;
+    }
+    m_isActiveTab = active;
+    if (m_isActiveTab && m_host != nullptr) {
+        m_host->geometry().reset();
+        if (m_lastViewport.width > 0.0 && m_lastViewport.height > 0.0) {
+            m_host->geometry().updateViewport(m_lastViewport);
+        }
+        for (auto it = m_store.nodesById().cbegin(); it != m_store.nodesById().cend(); ++it) {
+            const NodeId nid = it.key();
+            if (const auto box = m_geometry.layoutBox(nid); box.has_value()) {
+                m_host->geometry().updateNode(
+                    nid,
+                    *box,
+                    m_geometry.isRendered(nid),
+                    0,
+                    m_geometry.scrollMetrics(nid),
+                    m_geometry.renderedText(nid));
+            }
+        }
+    }
 }
 
 void FyreTabSession::setLifecycleActionHandler(std::function<void(const QString&)> handler) {
@@ -270,7 +309,7 @@ void FyreTabSession::applyCommit(const RenderCommit& commit) {
             }
         }
         out.insert(QStringLiteral("root"),
-            FyreStore::serializeSubtreeNode(*fallbackSubtree, m_lifecycleContext, m_fontRegistry));
+            FyreStore::serializeSubtreeNode(*fallbackSubtree, m_lifecycleContext, m_fontRegistry.data()));
         m_lifecycleTemplateVariant = out;
         emit lifecycleChanged();
         return;
@@ -311,17 +350,35 @@ void FyreTabSession::applyCommit(const RenderCommit& commit) {
     }
 
     const auto prevFocus = m_store.focusedNodeId();
-    m_store.applyCommit(commit);
+    QVector<NodeId> removedIds;
+    m_store.applyCommit(commit, &removedIds);
     if (commit.revision > 0) {
         m_lastCommitRevision = commit.revision;
     }
 
     if (sawReplaceRoot) {
         ++m_rootGeneration;
+        m_geometry.reset();
+        if (m_lastViewport.width > 0.0 && m_lastViewport.height > 0.0) {
+            m_geometry.updateViewport(m_lastViewport);
+        }
+        if (m_isActiveTab && m_host != nullptr) {
+            m_host->geometry().reset();
+            if (m_lastViewport.width > 0.0 && m_lastViewport.height > 0.0) {
+                m_host->geometry().updateViewport(m_lastViewport);
+            }
+        }
+    } else if (!removedIds.isEmpty()) {
+        for (NodeId rid : removedIds) {
+            m_geometry.removeNode(rid);
+            if (m_isActiveTab && m_host != nullptr) {
+                m_host->geometry().removeNode(rid);
+            }
+        }
+        scheduleLayoutNotification();
     }
     ++m_dataVersion;
 
-    rebuildCachedRootVariant();
     m_lastCommitMs = static_cast<double>(timer.nsecsElapsed()) / 1'000'000.0;
 
     if (m_store.focusedNodeId() != prevFocus) {
@@ -340,16 +397,11 @@ void FyreTabSession::applyCommit(const RenderCommit& commit) {
 
 void FyreTabSession::refreshFromStore() {
     ++m_dataVersion;
-    rebuildCachedRootVariant();
     emit stateChanged();
 }
 
-void FyreTabSession::rebuildCachedRootVariant() {
-    m_rootNodeVariant = m_store.serializeRoot(m_lifecycleContext, m_fontRegistry);
-}
-
 QVariantMap FyreTabSession::nodeVariant(qulonglong nodeId) const {
-    return m_store.serializeNode(static_cast<NodeId>(nodeId), m_lifecycleContext, m_fontRegistry, false);
+    return m_store.serializeNode(static_cast<NodeId>(nodeId), m_lifecycleContext, m_fontRegistry.data(), false);
 }
 
 QVariantList FyreTabSession::childIds(qulonglong nodeId) const {
@@ -548,7 +600,6 @@ void FyreTabSession::setHover(qulonglong nodeId, bool hovered) {
         return;
     }
     const NodeId nid = static_cast<NodeId>(nodeId);
-    m_host->setHoveredNode(m_tabId, nid, hovered);
     m_host->dispatchInputEvent(InputEvent::hoverEvent(m_tabId, nid, hovered));
 }
 
@@ -585,6 +636,12 @@ void FyreTabSession::triggerLifecycleAction(const QString& action) {
     } else if (act == QLatin1StringView("dismiss")) {
         m_lifecycleTemplateVariant = QVariantMap{{QStringLiteral("active"), false}};
         emit lifecycleChanged();
+        if (m_navigation != nullptr) {
+            m_navigation->dismissErrorBanner();
+        }
+        if (m_host->canGoBack(m_tabId) && m_host->lastLifecycleTemplate(m_tabId).has_value()) {
+            m_host->goBack(m_tabId);
+        }
     }
 }
 
@@ -704,6 +761,12 @@ void FyreTabSession::loadFontFaceNode(
     m_fontRegistry->registerFromDescriptor(desc, static_cast<NodeId>(nodeId));
 }
 
+void FyreTabSession::scheduleLayoutNotification() {
+    if (m_layoutNotifyTimer != nullptr && !m_layoutNotifyTimer->isActive()) {
+        m_layoutNotifyTimer->start();
+    }
+}
+
 void FyreTabSession::reportNodeGeometry(
     qulonglong nodeId,
     double x,
@@ -713,19 +776,47 @@ void FyreTabSession::reportNodeGeometry(
     bool visible,
     double zIndex,
     const QString& renderedText) {
-    if (m_host == nullptr || nodeId == 0) {
+    if (nodeId == 0) {
         return;
     }
     const auto safe = [](double v) { return std::isfinite(v) ? v : 0.0; };
     const Rect r{safe(x), safe(y), std::max(0.0, safe(width)), std::max(0.0, safe(height))};
-    m_host->geometry().updateNode(
-        static_cast<NodeId>(nodeId),
-        r,
-        visible,
-        static_cast<qint64>(std::llround(safe(zIndex))),
-        std::nullopt,
-        renderedText.isEmpty() ? std::nullopt : std::optional<QString>(renderedText));
-    m_host->notifyLayoutUpdated(m_tabId);
+    const std::optional<QString> textOpt = renderedText.isEmpty() ? std::nullopt : std::optional<QString>(renderedText);
+    const qint64 zOrd = static_cast<qint64>(std::llround(safe(zIndex)));
+    m_geometry.updateNode(static_cast<NodeId>(nodeId), r, visible, zOrd, std::nullopt, textOpt);
+    if (m_host != nullptr && m_isActiveTab) {
+        m_host->geometry().updateNode(static_cast<NodeId>(nodeId), r, visible, zOrd, std::nullopt, textOpt);
+    }
+    scheduleLayoutNotification();
+}
+
+void FyreTabSession::removeNodeGeometry(qulonglong nodeId) {
+    if (nodeId == 0) {
+        return;
+    }
+    m_geometry.removeNode(static_cast<NodeId>(nodeId));
+    if (m_host != nullptr && m_isActiveTab) {
+        m_host->geometry().removeNode(static_cast<NodeId>(nodeId));
+    }
+    scheduleLayoutNotification();
+}
+
+QVariantMap FyreTabSession::nodeGeometry(qulonglong nodeId) const {
+    if (nodeId == 0) {
+        return QVariantMap{{QStringLiteral("found"), false}};
+    }
+    const auto box = m_geometry.layoutBox(static_cast<NodeId>(nodeId));
+    if (!box.has_value()) {
+        return QVariantMap{{QStringLiteral("found"), false}};
+    }
+    return QVariantMap{
+        {QStringLiteral("found"), true},
+        {QStringLiteral("x"), box->x},
+        {QStringLiteral("y"), box->y},
+        {QStringLiteral("width"), box->width},
+        {QStringLiteral("height"), box->height},
+        {QStringLiteral("visible"), m_geometry.isRendered(static_cast<NodeId>(nodeId))},
+    };
 }
 
 void FyreTabSession::reportScrollMetrics(
@@ -736,7 +827,7 @@ void FyreTabSession::reportScrollMetrics(
     double offsetY,
     double viewportWidth,
     double viewportHeight) {
-    if (m_host == nullptr || nodeId == 0) {
+    if (nodeId == 0) {
         return;
     }
     const auto safe = [](double v) { return std::isfinite(v) ? v : 0.0; };
@@ -748,7 +839,11 @@ void FyreTabSession::reportScrollMetrics(
         std::max(0.0, safe(viewportWidth)),
         std::max(0.0, safe(viewportHeight)),
     };
-    m_host->geometry().updateScroll(static_cast<NodeId>(nodeId), sm);
+    m_geometry.updateScroll(static_cast<NodeId>(nodeId), sm);
+    if (m_host != nullptr && m_isActiveTab) {
+        m_host->geometry().updateScroll(static_cast<NodeId>(nodeId), sm);
+    }
+    scheduleLayoutNotification();
 }
 
 void FyreTabSession::updateViewportMetrics(
@@ -759,19 +854,28 @@ void FyreTabSession::updateViewportMetrics(
     if (m_host == nullptr) {
         return;
     }
+    if (m_envMonitor != nullptr) {
+        m_envMonitor->setStageViewportOwned(true);
+        if (refreshHz <= 0.0 || std::abs(refreshHz - 60.0) < 0.01) {
+            refreshHz = m_envMonitor->currentRefreshRateHz();
+        }
+    }
     const ViewportMetrics vp{
         std::max(1.0, std::isfinite(width) ? width : 1280.0),
         std::max(1.0, std::isfinite(height) ? height : 720.0),
         std::max(1.0, std::isfinite(devicePixelRatio) ? devicePixelRatio : 1.0),
         std::max(24.0, std::isfinite(refreshHz) ? refreshHz : 60.0),
     };
-    const ViewportMetrics current = m_host->geometry().viewport();
-    if (std::abs(current.width - vp.width) < 0.5
-        && std::abs(current.height - vp.height) < 0.5
-        && std::abs(current.scaleFactor - vp.scaleFactor) < 0.01) {
+    if (std::abs(m_lastViewport.width - vp.width) < 0.5
+        && std::abs(m_lastViewport.height - vp.height) < 0.5
+        && std::abs(m_lastViewport.scaleFactor - vp.scaleFactor) < 0.01) {
         return;
     }
-    m_host->geometry().updateViewport(vp);
+    m_lastViewport = vp;
+    m_geometry.updateViewport(vp);
+    if (m_isActiveTab) {
+        m_host->geometry().updateViewport(vp);
+    }
     m_host->setViewport(m_tabId, vp);
 }
 
@@ -804,7 +908,7 @@ void FyreTabSession::handleHostNavigation(const NavigationEvent& event) {
             m_lifecycleTemplateVariant = QVariantMap{{QStringLiteral("active"), false}};
             emit lifecycleChanged();
         }
-        const QVariantMap newSnapshot = m_store.createFrozenSnapshot(m_lifecycleContext, m_fontRegistry);
+        const QVariantMap newSnapshot = m_store.createFrozenSnapshot(m_lifecycleContext, m_fontRegistry.data());
         if (m_navigation != nullptr) {
             m_navigation->applyNavigationEvent(event, m_lastCommittedSnapshot, newSnapshot);
         }
@@ -824,15 +928,22 @@ void FyreTabSession::handleHostNavigation(const NavigationEvent& event) {
             event.errorMessage.isEmpty()
                 ? QStringLiteral("Navigation to '%1' failed.").arg(event.path)
                 : event.errorMessage);
+
+        updateLifecycleOverlay(event);
+        const bool overlayActive = m_lifecycleTemplateVariant.value(QStringLiteral("active")).toBool();
         if (m_navigation != nullptr) {
-            m_navigation->showErrorBanner(code, event.errorMessage, event.path, event.statusCode);
+            if (overlayActive) {
+                m_navigation->dismissErrorBanner();
+            } else {
+                m_navigation->showErrorBanner(code, event.errorMessage, event.path, event.statusCode);
+            }
         }
 
-        // Re-serialize root in case a cold-start Replace lifecycle template used <Text context="..."/>.
-        rebuildCachedRootVariant();
-        ++m_dataVersion;
-        emit stateChanged();
-        updateLifecycleOverlay(event);
+        if (!overlayActive) {
+            // Re-emit stateChanged in case a cold-start Replace lifecycle template used <Text context="..."/>.
+            ++m_dataVersion;
+            emit stateChanged();
+        }
     }
 
     emit navigationStateChanged();
@@ -864,7 +975,7 @@ void FyreTabSession::updateLifecycleOverlay(const NavigationEvent& event) {
     if (tmpl->parsedRoot.has_value()) {
         out.insert(
             QStringLiteral("root"),
-            FyreStore::serializeSubtreeNode(*tmpl->parsedRoot, m_lifecycleContext, m_fontRegistry));
+            FyreStore::serializeSubtreeNode(*tmpl->parsedRoot, m_lifecycleContext, m_fontRegistry.data()));
     }
 
     m_lifecycleTemplateVariant = out;
@@ -945,8 +1056,11 @@ FyreEngine::FyreEngine(
     registerDefaultCapabilities();
     wireHostHooks();
 
-    m_registryListenerToken = m_elementRegistry->addChangeListener([this]() {
-        syncDialectManifest();
+    QPointer<FyreEngine> self(this);
+    m_registryListenerToken = m_elementRegistry->addChangeListener([self]() {
+        if (self) {
+            self->syncDialectManifest();
+        }
     });
 
     connect(m_networkMonitor, &FyreNetworkMonitor::reachabilityChanged, this,
@@ -996,12 +1110,19 @@ void FyreEngine::wireHostHooks() {
     for (const QString& capId : m_capabilities.capabilityIds()) {
         m_host->registerCapabilityId(capId);
     }
-    m_host->setCapabilityHook([this](const QString& capId, const QString& method, const QString& payloadJson) {
-        return m_capabilities.invokeJson(capId, method, payloadJson);
+    QPointer<FyreEngine> self(this);
+    m_host->setCapabilityHook([self](const QString& capId, const QString& method, const QString& payloadJson) {
+        if (!self) {
+            return QString{};
+        }
+        return self->m_capabilities.invokeJson(capId, method, payloadJson);
     });
     m_host->setNativeFunctionHook(
-        [this](TabId tabId, NodeId nodeId, const QString& fnName, const QString& argJson) {
-            return m_elementRegistry->invokeFunction(tabId, nodeId, fnName, argJson);
+        [self](TabId tabId, NodeId nodeId, const QString& fnName, const QString& argJson) {
+            if (!self || self->m_elementRegistry == nullptr) {
+                return QString{};
+            }
+            return self->m_elementRegistry->invokeFunction(tabId, nodeId, fnName, argJson);
         });
 }
 
@@ -1047,6 +1168,8 @@ void FyreEngine::shutdown() {
     emit tabsChanged();
 
     if (m_host != nullptr) {
+        m_host->setCapabilityHook(nullptr);
+        m_host->setNativeFunctionHook(nullptr);
         m_host->flushStorage();
         m_host->shutdown();
     }
@@ -1070,9 +1193,16 @@ FyreTabSession* FyreEngine::openTab(const QString& initialUrl) {
         start();
     }
     const TabId tabId = m_host->createTab();
-    auto* sess = new FyreTabSession(m_host, tabId, &m_fontRegistry, m_elementRegistry, m_imageLoader, this);
+    auto* sess = new FyreTabSession(m_host.data(), tabId, &m_fontRegistry, m_elementRegistry, m_imageLoader.data(), this);
+    sess->setEnvironmentMonitor(m_environmentMonitor);
     sess->setReducedMotion(m_host->clientProfile().reducedMotion);
     sess->setNetworkOffline(!m_networkMonitor->isConnected());
+    for (FyreTabSession* existing : std::as_const(m_sessions)) {
+        if (existing != nullptr) {
+            existing->setActiveTabFlag(false);
+        }
+    }
+    sess->setActiveTabFlag(true);
     m_sessions.insert(tabId, sess);
     m_activeSession = sess;
     emit activeSessionChanged();
@@ -1107,6 +1237,9 @@ bool FyreEngine::closeTab(qulonglong tabId) {
     if (wasActive) {
         const auto remaining = openTabIds();
         m_activeSession = remaining.isEmpty() ? nullptr : m_sessions.value(remaining.last(), nullptr);
+        if (m_activeSession != nullptr) {
+            m_activeSession->setActiveTabFlag(true);
+        }
         emit activeSessionChanged();
     }
     emit tabsChanged();
@@ -1123,7 +1256,11 @@ bool FyreEngine::setActiveTab(qulonglong tabId) {
         return false;
     }
     if (m_activeSession != target) {
+        if (m_activeSession != nullptr) {
+            m_activeSession->setActiveTabFlag(false);
+        }
         m_activeSession = target;
+        m_activeSession->setActiveTabFlag(true);
         emit activeSessionChanged();
     }
     return true;
@@ -1139,21 +1276,34 @@ void FyreEngine::setTheme(const QString& themeId) {
         return;
     }
 
+    m_hasExplicitThemeOverride = true;
+    const bool themeDidChange = (m_theme != *parsed);
     m_theme = *parsed;
+    bool profileDidChange = false;
     if (m_host != nullptr) {
         ClientProfile profile = m_host->clientProfile();
-        profile.theme = m_theme;
-        profile.colorScheme = (m_theme == OmarchyTheme::SystemLight) ? ColorScheme::Light : ColorScheme::Dark;
-        m_host->syncClientProfile(profile);
+        const ColorScheme nextScheme = (m_theme == OmarchyTheme::SystemLight) ? ColorScheme::Light : ColorScheme::Dark;
+        if (profile.theme != m_theme || profile.colorScheme != nextScheme) {
+            profile.theme = m_theme;
+            profile.colorScheme = nextScheme;
+            m_host->syncClientProfile(profile);
+            profileDidChange = true;
+        }
     }
 
-    emit themeChanged();
-    emit profileChanged();
+    if (themeDidChange) {
+        emit themeChanged();
+    }
+    if (profileDidChange || themeDidChange) {
+        emit profileChanged();
+    }
 }
 
 void FyreEngine::setClientProfile(const ClientProfile& profile) {
+    const bool themeDidChange = (m_theme != profile.theme);
+    const bool profileDidChange = (m_host == nullptr) || (m_host->clientProfile() != profile);
     m_theme = profile.theme;
-    if (m_host != nullptr) {
+    if (m_host != nullptr && profileDidChange) {
         m_host->syncClientProfile(profile);
     }
     for (FyreTabSession* s : std::as_const(m_sessions)) {
@@ -1161,8 +1311,12 @@ void FyreEngine::setClientProfile(const ClientProfile& profile) {
             s->setReducedMotion(profile.reducedMotion);
         }
     }
-    emit themeChanged();
-    emit profileChanged();
+    if (themeDidChange) {
+        emit themeChanged();
+    }
+    if (profileDidChange) {
+        emit profileChanged();
+    }
 }
 
 void FyreEngine::registerCapability(std::shared_ptr<FyreCapabilityProvider> provider) {

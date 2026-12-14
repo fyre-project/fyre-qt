@@ -50,8 +50,8 @@ R"VSS(/* Fyre Qt — Omarchy 4 / Hyprland Design Tokens (text/qt+vss) */
     --surface-input: #16161e;
     --border: #2f3549;
     --text: #c0caf5;
-    --text-secondary: #9aa5ce;
-    --text-muted: #565f89;
+    --text-secondary: #a9b4db;
+    --text-muted: #8c97be;
     --accent: #7aa2f7;
     --accent-soft: #222b49;
     --accent-text: #131520;
@@ -72,7 +72,7 @@ R"VSS(/* Fyre Qt — Omarchy 4 / Hyprland Design Tokens (text/qt+vss) */
       --border: #45475a;
       --text: #cdd6f4;
       --text-secondary: #bac2de;
-      --text-muted: #6c7086;
+      --text-muted: #9ca2bc;
       --accent: #cba6f7;
       --accent-soft: #2e2444;
       --accent-text: #11111b;
@@ -92,7 +92,7 @@ R"VSS(/* Fyre Qt — Omarchy 4 / Hyprland Design Tokens (text/qt+vss) */
       --border: #4c566a;
       --text: #eceff4;
       --text-secondary: #d8dee9;
-      --text-muted: #8796b0;
+      --text-muted: #b2c0d8;
       --accent: #88c0d0;
       --accent-soft: #314452;
       --accent-text: #20252e;
@@ -112,7 +112,7 @@ R"VSS(/* Fyre Qt — Omarchy 4 / Hyprland Design Tokens (text/qt+vss) */
       --border: #433e3b;
       --text: #ebdbb2;
       --text-secondary: #d5c4a1;
-      --text-muted: #928374;
+      --text-muted: #a89984;
       --accent: #fe8019;
       --accent-soft: #3b2a1d;
       --accent-text: #1d2021;
@@ -132,7 +132,7 @@ R"VSS(/* Fyre Qt — Omarchy 4 / Hyprland Design Tokens (text/qt+vss) */
       --border: #475258;
       --text: #d3c6aa;
       --text-secondary: #b9b09a;
-      --text-muted: #859289;
+      --text-muted: #a3b0a6;
       --accent: #a7c080;
       --accent-soft: #303d31;
       --accent-text: #1e2326;
@@ -152,7 +152,7 @@ R"VSS(/* Fyre Qt — Omarchy 4 / Hyprland Design Tokens (text/qt+vss) */
       --border: #d4dce8;
       --text: #182032;
       --text-secondary: #46526a;
-      --text-muted: #6e7b94;
+      --text-muted: #525e75;
       --accent: #3b6cf5;
       --accent-soft: #e5eeff;
       --accent-text: #ffffff;
@@ -307,7 +307,7 @@ R"VSS(/* Fyre Qt — Core Qt Quick Stylesheet (text/qt+vss) */
     }
   }
 
-  @supports (feature(hyprland-blur)) {
+  @supports (feature(qt-quick)) {
     .supports-probe {
       background(var(--accent-soft));
       border(width=1, color=var(--accent));
@@ -491,7 +491,7 @@ QString ShowcaseDocuments::vmlForRoute(
                 "          <Text class=\"label-muted\">Border color is expanded dynamically from data-accent=\"#9ece6a\" by LocalVssEngine.</Text>\n"
                 "        </Card>\n"
                 "        <Card class=\"supports-probe\">\n"
-                "          <Text class=\"section-title\">@supports (feature(hyprland-blur))</Text>\n"
+                "          <Text class=\"section-title\">@supports (feature(qt-quick))</Text>\n"
                 "          <Text class=\"label-muted\">Matched against DialectCapabilities::qtDefault() with cached evaluation.</Text>\n"
                 "        </Card>\n"
                 "      </GridLayout>\n"
@@ -548,7 +548,11 @@ QString ShowcaseDocuments::vmlForRoute(
                 "        <Text class=\"hero-subtitle\">Every button variant, status chip, and host-driven Alert / Confirm / Prompt modal dialog.</Text>\n"
                 "      </Card>\n"
                 "      <Card class=\"surface-card\">\n"
-                "        <Text class=\"section-title\">Button Variants</Text>\n"
+                "        <RowLayout spacing=\"10\">\n"
+                "          <Text class=\"section-title\" fill=\"true\">Button Variants</Text>\n"
+                "          <Badge id=\"ctrl-btn-badge\" variant=\"accent\">0 CLICKS</Badge>\n"
+                "        </RowLayout>\n"
+                "        <Text id=\"ctrl-btn-status\" class=\"label-muted\">Click any button variant to dispatch Activate.</Text>\n"
                 "        <Flow spacing=\"10\">\n"
                 "          <Button id=\"ctrl-btn-primary\">Primary Button</Button>\n"
                 "          <TonalButton id=\"ctrl-btn-tonal\">Tonal Button</TonalButton>\n"
@@ -1105,7 +1109,7 @@ QString ShowcaseDocuments::vmlForRoute(
                 "          <Flow spacing=\"14\">\n"
                 "            <RoundedRectangle cornerRadius=\"12\" width=\"96\" height=\"56\" style=\"fill('#7aa2f7');\"/>\n"
                 "            <Circle size=\"58\" style=\"trim(from: 0.0, to: 0.78); stroke('#9ece6a', lineWidth: 5);\"/>\n"
-                "            <Capsule width=\"104\" height=\"38\" style=\"fill('#bb9af7'); stroke('#c0caf5', lineWidth: 2);\"/>\n"
+                "            <Capsule width=\"104\" height=\"38\" style=\"fill('#bb9af7'); stroke(primary, lineWidth: 2);\"/>\n"
                 "            <Ellipse width=\"92\" height=\"52\" style=\"fill('#7dcfff');\"/>\n"
                 "          </Flow>\n"
                 "        </GroupBox>\n"
@@ -1134,10 +1138,11 @@ QString ShowcaseDocuments::vmlForRoute(
                 "          </RowLayout>\n"
                 "        </GroupBox>\n"
                 "        <GroupBox title=\"Desktop Pickers &amp; Steppers\">\n"
-                "          <LabeledContent label=\"Renderer\"><Picker options=\"Vulkan,Metal,OpenGL,Software\" selection=\"Metal\"/></LabeledContent>\n"
-                "          <LabeledContent label=\"Release Date\"><DatePicker value=\"2026-12-13\"/></LabeledContent>\n"
-                "          <LabeledContent label=\"Accent Swatch\"><ColorPicker value=\"#7aa2f7\"/></LabeledContent>\n"
-                "          <LabeledContent label=\"Workers\"><Stepper value=\"4\" min=\"1\" max=\"16\" step=\"1\"/></LabeledContent>\n"
+                "          <LabeledContent label=\"Renderer\"><Picker id=\"gfx-picker\" options=\"Vulkan,Metal,OpenGL,Software\" selection=\"Metal\"/></LabeledContent>\n"
+                "          <LabeledContent label=\"Release Date\"><DatePicker id=\"gfx-date\" value=\"2026-12-13\"/></LabeledContent>\n"
+                "          <LabeledContent label=\"Accent Swatch\"><ColorPicker id=\"gfx-color\" value=\"#7aa2f7\"/></LabeledContent>\n"
+                "          <LabeledContent label=\"Workers\"><Stepper id=\"gfx-stepper\" value=\"4\" min=\"1\" max=\"16\" step=\"1\"/></LabeledContent>\n"
+                "          <Code id=\"gfx-controls-echo\">renderer=Metal | date=2026-12-13 | swatch=#7aa2f7 | workers=4</Code>\n"
                 "        </GroupBox>\n"
                 "      </GridLayout>\n"
                 "      <HSplitView height=\"150\">\n"

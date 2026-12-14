@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <functional>
 #include <list>
+#include <memory>
 #include <string>
 #include <unordered_map>
 
@@ -33,6 +34,32 @@ class FyreImageLoader : public QObject {
 public:
     static constexpr std::size_t kDefaultMaxEntries = 64;
     static constexpr std::size_t kDefaultMaxBytes = 32u * 1024u * 1024u;
+    static constexpr qint64 kMaxDownloadBytes = 16 * 1024 * 1024;
+    static constexpr int kTransferTimeoutMs = 15000;
+
+    struct CacheItem {
+        QImage image;
+        std::size_t bytes = 0;
+    };
+
+    struct CacheState {
+        mutable QMutex mutex;
+        std::size_t maxEntries = kDefaultMaxEntries;
+        std::size_t maxBytes = kDefaultMaxBytes;
+        std::size_t currentBytes = 0;
+        quint64 hits = 0;
+        quint64 misses = 0;
+
+        using LruList = std::list<std::pair<std::string, CacheItem>>;
+        mutable LruList lru;
+        mutable std::unordered_map<std::string, LruList::iterator> index;
+        QHash<QString, AsyncImagePhase> phases;
+        QHash<QString, QString> errors;
+
+        void insertLocked(const std::string& key, QImage img);
+        void evictToBudgetLocked(std::size_t limitEntries, std::size_t limitBytes);
+        [[nodiscard]] QImage lookup(const QString& url) const;
+    };
 
     using RemoteFetcher = std::function<void(
         const QString& url,
@@ -63,31 +90,13 @@ public:
     void shrinkIfNeeded(bool aggressive = false);
     void clear();
 
+    [[nodiscard]] std::weak_ptr<CacheState> weakCacheState() const { return m_state; }
+
 signals:
     void imagePhaseChanged(const QString& url, const QString& phase);
 
 private:
-    struct CacheItem {
-        QImage image;
-        std::size_t bytes = 0;
-    };
-
-    void insertIntoLruLocked(const std::string& key, QImage img);
-    void evictToBudgetLocked(std::size_t maxEntries, std::size_t maxBytes);
-
-    mutable QMutex m_mutex;
-    std::size_t m_maxEntries = kDefaultMaxEntries;
-    std::size_t m_maxBytes = kDefaultMaxBytes;
-    std::size_t m_currentBytes = 0;
-    quint64 m_hits = 0;
-    quint64 m_misses = 0;
-
-    using LruList = std::list<std::pair<std::string, CacheItem>>;
-    mutable LruList m_lru;
-    mutable std::unordered_map<std::string, LruList::iterator> m_index;
-    QHash<QString, AsyncImagePhase> m_phases;
-    QHash<QString, QString> m_errors;
-
+    std::shared_ptr<CacheState> m_state;
     RemoteFetcher m_customFetcher;
     QNetworkAccessManager* m_nam = nullptr;
 };
@@ -99,7 +108,8 @@ public:
     QImage requestImage(const QString& id, QSize* size, const QSize& requestedSize) override;
 
 private:
-    FyreImageLoader* m_loader = nullptr;
+    std::weak_ptr<FyreImageLoader::CacheState> m_cacheState;
+    bool m_useSharedFallback = false;
 };
 
 } // namespace fyre::qt

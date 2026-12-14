@@ -8,14 +8,41 @@ Item {
     property var engine: null
     property var session: null
     property var theme: ({})
+    property int refreshTick: 0
 
     readonly property bool isVisible: Boolean(engine && engine.debugDxEnabled && engine.diagnosticsHudVisible)
-    readonly property var snapshot: (isVisible && engine && engine.diagnosticsOverlaySnapshot)
-                                    ? engine.diagnosticsOverlaySnapshot()
-                                    : ({})
+    readonly property var snapshot: {
+        var _t = refreshTick
+        var _v = session ? session.dataVersion : 0
+        return (isVisible && engine && engine.diagnosticsOverlaySnapshot)
+               ? engine.diagnosticsOverlaySnapshot()
+               : ({})
+    }
 
     visible: isVisible
     z: 140
+
+    Connections {
+        target: hudRoot.session
+        ignoreUnknownSignals: true
+        function onStateChanged() { hudRoot.refreshTick++ }
+        function onNavigationStateChanged() { hudRoot.refreshTick++ }
+    }
+
+    Connections {
+        target: hudRoot.engine
+        ignoreUnknownSignals: true
+        function onDiagnosticsOverlayChanged() { hudRoot.refreshTick++ }
+        function onTabsChanged() { hudRoot.refreshTick++ }
+        function onActiveSessionChanged() { hudRoot.refreshTick++ }
+    }
+
+    Timer {
+        interval: 500
+        repeat: true
+        running: hudRoot.isVisible
+        onTriggered: hudRoot.refreshTick++
+    }
 
     Rectangle {
         anchors.right: parent.right

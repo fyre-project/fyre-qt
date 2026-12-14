@@ -241,7 +241,7 @@ void FyreStore::insertSubtreeIterative(const SubtreeNode& subtree, NodeId parent
     }
 }
 
-void FyreStore::removeSubtreeIterative(NodeId nodeId) {
+void FyreStore::removeSubtreeIterative(NodeId nodeId, QVector<NodeId>* outRemovedNodeIds) {
     QVector<NodeId> stack;
     stack.append(nodeId);
     while (!stack.isEmpty()) {
@@ -256,6 +256,9 @@ void FyreStore::removeSubtreeIterative(NodeId nodeId) {
         }
         if (m_focusedNodeId.has_value() && *m_focusedNodeId == curId) {
             m_focusedNodeId.reset();
+        }
+        if (outRemovedNodeIds != nullptr) {
+            outRemovedNodeIds->append(curId);
         }
         m_nodesById.erase(it);
     }
@@ -377,7 +380,7 @@ void FyreStore::sanitizeNodeAttributes(FyreNode& node, QVector<Diagnostic>& outD
     }
 }
 
-bool FyreStore::applyCommit(const RenderCommit& commit) {
+bool FyreStore::applyCommit(const RenderCommit& commit, QVector<NodeId>* outRemovedNodeIds) {
     bool topologyChanged = false;
     bool sawReplaceRoot = false;
 
@@ -466,7 +469,7 @@ bool FyreStore::applyCommit(const RenderCommit& commit) {
                 if (m_rootId.has_value() && *m_rootId == payload.nodeId) {
                     m_rootId.reset();
                 }
-                removeSubtreeIterative(payload.nodeId);
+                removeSubtreeIterative(payload.nodeId, outRemovedNodeIds);
                 topologyChanged = true;
             } else if constexpr (std::is_same_v<T, SetAttributeOp>) {
                 if (auto it = m_nodesById.find(payload.nodeId); it != m_nodesById.end()) {

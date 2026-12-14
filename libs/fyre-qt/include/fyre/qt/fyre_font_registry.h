@@ -29,6 +29,9 @@ class FyreFontRegistry : public QObject {
     Q_OBJECT
 
 public:
+    static constexpr qint64 kMaxFontBytes = 8 * 1024 * 1024;
+    static constexpr int kTransferTimeoutMs = 15000;
+
     using RemoteFetcher = std::function<void(
         const QString& url,
         std::function<void(const QByteArray& bytes, const QString& error)> completion)>;

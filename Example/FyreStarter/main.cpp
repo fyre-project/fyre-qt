@@ -1,13 +1,13 @@
 #include "fyre/qt/fyre_qt.h"
 
-#include <QGuiApplication>
+#include <QApplication>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
 #include <QQuickWindow>
 
 int main(int argc, char* argv[]) {
-    QGuiApplication app(argc, argv);
+    QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("FyreStarter"));
     QQuickStyle::setStyle(QStringLiteral("Basic"));
 

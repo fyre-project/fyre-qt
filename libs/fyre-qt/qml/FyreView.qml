@@ -17,8 +17,8 @@ Item {
         border: "#2f3549",
         borderFocus: "#7aa2f7",
         textPrimary: "#c0caf5",
-        textSecondary: "#9aa5ce",
-        textMuted: "#565f89",
+        textSecondary: "#a9b4db",
+        textMuted: "#8c97be",
         accent: "#7aa2f7",
         accentHover: "#89b4fa",
         accentText: "#131520",
@@ -36,8 +36,10 @@ Item {
     readonly property var navErrorBanner: (navCoord && navCoord.errorBanner) ? navCoord.errorBanner : ({ active: false })
     readonly property var navSheet: (navCoord && navCoord.activeSheet) ? navCoord.activeSheet : ({ active: false })
     readonly property var navCover: (navCoord && navCoord.activeFullScreenCover) ? navCoord.activeFullScreenCover : ({ active: false })
-    readonly property bool showOfflineBanner: Boolean(session && session.isOffline
-                                                      && !(session.lifecycleTemplateVariant && session.lifecycleTemplateVariant.active))
+    readonly property bool lifecycleOverlayActive: Boolean(session && session.lifecycleTemplateVariant
+                                                           && session.lifecycleTemplateVariant.active)
+    readonly property bool showOfflineBanner: Boolean(session && session.isOffline && !lifecycleOverlayActive)
+    readonly property bool showNavErrorBanner: Boolean(navErrorBanner && navErrorBanner.active && !lifecycleOverlayActive)
 
     clip: true
 
@@ -50,6 +52,21 @@ Item {
             var dpr = Screen.devicePixelRatio > 0 ? Screen.devicePixelRatio : 1.0
             session.updateViewportMetrics(width, height, dpr, 60.0)
         }
+    }
+
+    function findNodeViewById(item, targetId) {
+        if (!item || targetId <= 0) return null
+        if (item.hasNodePayload !== undefined && Number(item.nodeId) === targetId) {
+            return item
+        }
+        var kids = item.children
+        if (kids && kids.length) {
+            for (var i = 0; i < kids.length; ++i) {
+                var found = findNodeViewById(kids[i], targetId)
+                if (found) return found
+            }
+        }
+        return null
     }
 
     Column {
@@ -110,10 +127,10 @@ Item {
             }
         }
 
-        // Non-blocking navigation error banner (FYRE-NAV-001..003)
+        // Non-blocking navigation error banner (FYRE-NAV-001..003), suppressed during full lifecycle overlays
         Rectangle {
             width: parent.width
-            visible: Boolean(viewRoot.navErrorBanner && viewRoot.navErrorBanner.active)
+            visible: viewRoot.showNavErrorBanner
             height: visible ? errRow.implicitHeight + 14 : 0
             color: viewRoot.theme.isDark ? "#2d1820" : "#ffecef"
             border.width: 1
@@ -197,7 +214,7 @@ Item {
         }
     }
 
-    // StackView driving push/replace/popToRoot transitions
+    // StackView driving push/replace/popToRoot transitions without live-DOM ghost-fade
     StackView {
         id: navStack
         anchors.top: topBanners.bottom
@@ -207,53 +224,38 @@ Item {
         clip: true
         initialItem: livePageComponent
 
-            pushEnter: Transition {
-                NumberAnimation {
-                    property: "opacity"
-                    from: viewRoot.reducedMotion ? 1.0 : 0.0
-                    to: 1.0
-                    duration: viewRoot.reducedMotion ? 0 : 140
-                }
-            }
-            pushExit: Transition {
-                NumberAnimation {
-                    property: "opacity"
-                    from: 1.0
-                    to: 0.0
-                    duration: viewRoot.reducedMotion ? 0 : 100
-                }
-            }
-            popEnter: Transition {
-                NumberAnimation {
-                    property: "opacity"
-                    from: viewRoot.reducedMotion ? 1.0 : 0.0
-                    to: 1.0
-                    duration: viewRoot.reducedMotion ? 0 : 140
-                }
-            }
-            popExit: Transition {
-                NumberAnimation {
-                    property: "opacity"
-                    from: 1.0
-                    to: 0.0
-                    duration: viewRoot.reducedMotion ? 0 : 100
-                }
-            }
-            replaceEnter: Transition {
-                NumberAnimation {
-                    property: "opacity"
-                    from: viewRoot.reducedMotion ? 1.0 : 0.0
-                    to: 1.0
-                    duration: viewRoot.reducedMotion ? 0 : 110
-                }
-            }
-        replaceExit: Transition {
+        pushEnter: Transition {
             NumberAnimation {
                 property: "opacity"
-                from: 1.0
-                to: 0.0
-                duration: viewRoot.reducedMotion ? 0 : 90
+                from: viewRoot.reducedMotion ? 1.0 : 0.0
+                to: 1.0
+                duration: viewRoot.reducedMotion ? 0 : 120
             }
+        }
+        pushExit: Transition {
+            PropertyAction { property: "visible"; value: false }
+        }
+        popEnter: Transition {
+            NumberAnimation {
+                property: "opacity"
+                from: viewRoot.reducedMotion ? 1.0 : 0.0
+                to: 1.0
+                duration: viewRoot.reducedMotion ? 0 : 120
+            }
+        }
+        popExit: Transition {
+            PropertyAction { property: "visible"; value: false }
+        }
+        replaceEnter: Transition {
+            NumberAnimation {
+                property: "opacity"
+                from: viewRoot.reducedMotion ? 1.0 : 0.0
+                to: 1.0
+                duration: viewRoot.reducedMotion ? 0 : 100
+            }
+        }
+        replaceExit: Transition {
+            PropertyAction { property: "visible"; value: false }
         }
     }
 
@@ -278,68 +280,138 @@ Item {
             id: pageScroll
             contentWidth: availableWidth
             ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+            StackView.onDeactivated: rootHostLoader.active = false
+            StackView.onRemoved: rootHostLoader.active = false
+
+            function reportPageScroll() {
+                if (!viewRoot.session || Number(viewRoot.currentRootId) <= 0 || !pageScroll.contentItem) return
+                var flick = pageScroll.contentItem
+                if (flick.contentY === undefined) return
+                viewRoot.session.reportScrollMetrics(
+                    viewRoot.currentRootId,
+                    flick.contentWidth,
+                    flick.contentHeight,
+                    flick.contentX,
+                    flick.contentY,
+                    pageScroll.availableWidth,
+                    pageScroll.availableHeight)
+            }
 
             function applyScrollCommand(cmd) {
                 if (!cmd || !pageScroll.contentItem) return
                 var flick = pageScroll.contentItem
                 if (flick.contentY === undefined) return
                 var maxY = Math.max(0, flick.contentHeight - pageScroll.availableHeight)
+                var targetId = Number(cmd.nodeId || 0)
+
                 if (cmd.kind === "scrollTo") {
-                    flick.contentY = Math.max(0, Math.min(maxY, Number(cmd.y || 0)))
+                    if (targetId === 0 || targetId === Number(viewRoot.currentRootId)) {
+                        flick.contentY = Math.max(0, Math.min(maxY, Number(cmd.y || 0)))
+                    }
                 } else if (cmd.kind === "scrollIntoView") {
-                    var anchor = String(cmd.anchor || "nearest")
-                    if (anchor === "top") {
-                        flick.contentY = 0
-                    } else if (anchor === "bottom") {
-                        flick.contentY = maxY
-                    } else if (anchor === "center") {
-                        flick.contentY = maxY * 0.5
+                    var anchor = String(cmd.anchor || "nearest").toLowerCase()
+                    var vpH = Math.max(1, pageScroll.availableHeight)
+                    var targetY = -1
+                    var targetH = 0
+
+                    var foundItem = rootHostLoader.item ? viewRoot.findNodeViewById(rootHostLoader.item, targetId) : null
+                    if (foundItem) {
+                        var pt = foundItem.mapToItem(pageContent, 0, 0)
+                        targetY = pt.y
+                        targetH = foundItem.height
+                    } else if (viewRoot.session && targetId > 0) {
+                        var geom = viewRoot.session.nodeGeometry(targetId)
+                        if (geom && geom.found) {
+                            var mapped = pageContent.mapFromItem(null, Number(geom.x), Number(geom.y))
+                            targetY = mapped.y
+                            targetH = Number(geom.height || 0)
+                        }
+                    }
+
+                    if (targetY >= 0) {
+                        var desiredY = flick.contentY
+                        if (anchor === "top" || anchor === "leading") {
+                            desiredY = targetY
+                        } else if (anchor === "bottom" || anchor === "trailing") {
+                            desiredY = targetY + targetH - vpH
+                        } else if (anchor === "center") {
+                            desiredY = targetY + (targetH - vpH) * 0.5
+                        } else {
+                            // nearest
+                            if (targetY < flick.contentY) {
+                                desiredY = targetY
+                            } else if (targetY + targetH > flick.contentY + vpH) {
+                                desiredY = targetY + targetH - vpH
+                            }
+                        }
+                        flick.contentY = Math.max(0, Math.min(maxY, desiredY))
+                    } else {
+                        if (anchor === "top" || anchor === "leading") {
+                            flick.contentY = 0
+                        } else if (anchor === "bottom" || anchor === "trailing") {
+                            flick.contentY = maxY
+                        } else if (anchor === "center") {
+                            flick.contentY = maxY * 0.5
+                        }
                     }
                 }
-                if (viewRoot.session && Number(viewRoot.currentRootId) > 0) {
-                    viewRoot.session.reportScrollMetrics(
-                        viewRoot.currentRootId,
-                        flick.contentWidth,
-                        flick.contentHeight,
-                        flick.contentX,
-                        flick.contentY,
-                        pageScroll.availableWidth,
-                        pageScroll.availableHeight)
-                }
+                reportPageScroll()
+            }
+
+            Connections {
+                target: pageScroll.contentItem
+                enabled: navStack.currentItem === pageScroll
+                ignoreUnknownSignals: true
+                function onContentYChanged() { Qt.callLater(pageScroll.reportPageScroll) }
+                function onContentXChanged() { Qt.callLater(pageScroll.reportPageScroll) }
+                function onContentHeightChanged() { Qt.callLater(pageScroll.reportPageScroll) }
             }
 
             Connections {
                 target: viewRoot.session
+                enabled: navStack.currentItem === pageScroll
                 function onScrollCommandChanged() {
-                    if (viewRoot.session) {
+                    if (viewRoot.session && navStack.currentItem === pageScroll) {
                         pageScroll.applyScrollCommand(viewRoot.session.latestScrollCommand)
                     }
                 }
             }
 
+            function syncGenerationIfCurrent() {
+                if (navStack.currentItem !== pageScroll) return
+                if (rootHostLoader.loadedGeneration >= 0
+                    && rootHostLoader.loadedGeneration !== Number(viewRoot.currentGeneration)) {
+                    rootHostLoader.active = false
+                    rootHostLoader.active = true
+                    if (pageScroll.contentItem && pageScroll.contentItem.contentY !== undefined) {
+                        pageScroll.contentItem.contentY = 0
+                    }
+                }
+            }
+
             Item {
+                id: pageContent
                 width: pageScroll.availableWidth
                 implicitHeight: rootHostLoader.item ? rootHostLoader.item.implicitHeight + 44 : 120
                 height: Math.max(pageScroll.availableHeight, implicitHeight)
 
                 Loader {
                     id: rootHostLoader
+                    property int loadedGeneration: -1
                     x: 24
                     y: 20
                     width: Math.max(200, parent.width - 48)
                     sourceComponent: (viewRoot.session && viewRoot.currentRootId > 0)
                                      ? rootNodeComponent
                                      : emptyStateComponent
+                    onLoaded: loadedGeneration = Number(viewRoot.currentGeneration)
                 }
 
                 Connections {
-                    target: viewRoot.session
-                    function onStateChanged() {
-                        if (rootHostLoader.item && rootHostLoader.item.trackedGeneration !== undefined
-                            && rootHostLoader.item.trackedGeneration !== viewRoot.currentGeneration) {
-                            rootHostLoader.active = false
-                            rootHostLoader.active = true
-                        }
+                    target: viewRoot
+                    enabled: navStack.currentItem === pageScroll
+                    function onCurrentGenerationChanged() {
+                        Qt.callLater(pageScroll.syncGenerationIfCurrent)
                     }
                 }
             }
@@ -349,7 +421,6 @@ Item {
     Component {
         id: rootNodeComponent
         FyreNodeView {
-            property var trackedGeneration: viewRoot.currentGeneration
             session: viewRoot.session
             theme: viewRoot.theme
             nodeId: viewRoot.currentRootId
@@ -360,7 +431,6 @@ Item {
     Component {
         id: emptyStateComponent
         ColumnLayout {
-            property var trackedGeneration: -1
             spacing: 8
             Text {
                 text: "No Fyre VML document loaded."
@@ -370,18 +440,30 @@ Item {
         }
     }
 
-    // NavigationCoordinator sheet presentation
+    // NavigationCoordinator sheet presentation (imperative open/close prevents Esc/backdrop bricking)
     Popup {
         id: navSheetPopup
+        readonly property bool shouldOpen: Boolean(viewRoot.navSheet && viewRoot.navSheet.active)
         anchors.centerIn: parent
         modal: true
         focus: true
-        visible: Boolean(viewRoot.navSheet && viewRoot.navSheet.active)
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         width: Math.min(540, Math.max(280, viewRoot.width - 48))
         height: Math.min(560, Math.max(220, viewRoot.height - 64))
         padding: 18
+
+        function syncOpenState() {
+            if (shouldOpen) {
+                if (!opened) open()
+            } else {
+                if (opened || visible) close()
+            }
+        }
+        onShouldOpenChanged: syncOpenState()
+        Component.onCompleted: if (shouldOpen) syncOpenState()
+
         onClosed: {
-            if (viewRoot.navCoord && viewRoot.navSheet && viewRoot.navSheet.active) {
+            if (viewRoot.navCoord && shouldOpen) {
                 viewRoot.navCoord.dismissSheet()
             }
         }
@@ -412,7 +494,7 @@ Item {
             Loader {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                active: navSheetPopup.visible
+                active: navSheetPopup.opened || navSheetPopup.visible
                 sourceComponent: ScrollView {
                     clip: true
                     contentWidth: availableWidth
@@ -430,18 +512,30 @@ Item {
         }
     }
 
-    // NavigationCoordinator fullScreenCover presentation
+    // NavigationCoordinator fullScreenCover presentation (imperative open/close prevents Esc/backdrop bricking)
     Popup {
         id: navCoverPopup
+        readonly property bool shouldOpen: Boolean(viewRoot.navCover && viewRoot.navCover.active)
         anchors.centerIn: parent
         modal: true
         focus: true
-        visible: Boolean(viewRoot.navCover && viewRoot.navCover.active)
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         width: Math.max(280, viewRoot.width)
         height: Math.max(220, viewRoot.height)
         padding: 20
+
+        function syncOpenState() {
+            if (shouldOpen) {
+                if (!opened) open()
+            } else {
+                if (opened || visible) close()
+            }
+        }
+        onShouldOpenChanged: syncOpenState()
+        Component.onCompleted: if (shouldOpen) syncOpenState()
+
         onClosed: {
-            if (viewRoot.navCoord && viewRoot.navCover && viewRoot.navCover.active) {
+            if (viewRoot.navCoord && shouldOpen) {
                 viewRoot.navCoord.dismissFullScreenCover()
             }
         }
@@ -478,7 +572,7 @@ Item {
             Loader {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                active: navCoverPopup.visible
+                active: navCoverPopup.opened || navCoverPopup.visible
                 sourceComponent: ScrollView {
                     clip: true
                     contentWidth: availableWidth

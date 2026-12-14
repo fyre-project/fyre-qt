@@ -1,13 +1,17 @@
 #include "fyre/qt/fyre_engine.h"
 #include "fyre/showcase/showcase_controller.h"
 
+#include <QAction>
+#include <QApplication>
 #include <QCommandLineOption>
 #include <QCommandLineParser>
 #include <QDir>
 #include <QFileInfo>
 #include <QFont>
-#include <QGuiApplication>
 #include <QIcon>
+#include <QKeySequence>
+#include <QMenu>
+#include <QMenuBar>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
@@ -15,10 +19,11 @@
 #include <QTimer>
 
 #include <iostream>
+#include <memory>
 
 int main(int argc, char* argv[]) {
-    QGuiApplication app(argc, argv);
-    if (QGuiApplication::platformName() == QLatin1StringView("offscreen")) {
+    QApplication app(argc, argv);
+    if (QApplication::platformName() == QLatin1StringView("offscreen")) {
         QFont::insertSubstitution(QStringLiteral("Sans Serif"), QStringLiteral("Helvetica"));
         QFont::insertSubstitution(QStringLiteral("Monospace"), QStringLiteral("Menlo"));
         app.setFont(QFont(QStringLiteral("Helvetica"), 13));
@@ -96,10 +101,18 @@ int main(int argc, char* argv[]) {
     QQmlApplicationEngine qmlEngine;
     fyre::qt::FyreEngine::registerQmlImageProvider(&qmlEngine);
 
+    const bool installMacMenuBar =
+#ifdef Q_OS_MACOS
+        (QApplication::platformName() != QLatin1StringView("offscreen"));
+#else
+        false;
+#endif
+
     qmlEngine.rootContext()->setContextProperty(QStringLiteral("showcase"), &controller);
     qmlEngine.rootContext()->setContextProperty(QStringLiteral("initialWindowWidth"), okW ? winW : 1280);
     qmlEngine.rootContext()->setContextProperty(QStringLiteral("initialWindowHeight"), okH ? winH : 820);
     qmlEngine.rootContext()->setContextProperty(QStringLiteral("initialInspectorOpen"), parser.isSet(inspectorOpt));
+    qmlEngine.rootContext()->setContextProperty(QStringLiteral("hasNativeMenuBar"), installMacMenuBar);
 
     QObject::connect(
         &qmlEngine,
@@ -113,9 +126,41 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    std::unique_ptr<QMenuBar> nativeMenuBar;
     if (auto* mainWin = qobject_cast<QQuickWindow*>(qmlEngine.rootObjects().first())) {
         if (controller.engine() != nullptr && controller.engine()->environmentMonitor() != nullptr) {
             controller.engine()->environmentMonitor()->attachWindow(mainWin);
+        }
+
+        if (installMacMenuBar) {
+            nativeMenuBar = std::make_unique<QMenuBar>(nullptr);
+
+            QMenu* fileMenu = nativeMenuBar->addMenu(QStringLiteral("File"));
+            QAction* quitAct = fileMenu->addAction(QStringLiteral("Quit Fyre Qt"));
+            quitAct->setMenuRole(QAction::QuitRole);
+            quitAct->setShortcut(QKeySequence::Quit);
+            QObject::connect(quitAct, &QAction::triggered, &app, &QCoreApplication::quit);
+
+            QMenu* viewMenu = nativeMenuBar->addMenu(QStringLiteral("View"));
+            QAction* reloadAct = viewMenu->addAction(QStringLiteral("Reload Route"));
+            reloadAct->setShortcut(QKeySequence::Refresh);
+            QObject::connect(reloadAct, &QAction::triggered, &controller, &fyre::showcase::ShowcaseController::reloadCurrent);
+
+            QAction* inspectorAct = viewMenu->addAction(QStringLiteral("Toggle Source Inspector"));
+            inspectorAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+I")));
+            QObject::connect(inspectorAct, &QAction::triggered, mainWin, [mainWin]() {
+                const bool open = mainWin->property("inspectorOpen").toBool();
+                mainWin->setProperty("inspectorOpen", !open);
+            });
+
+            QMenu* navMenu = nativeMenuBar->addMenu(QStringLiteral("Navigate"));
+            QAction* backAct = navMenu->addAction(QStringLiteral("Back"));
+            backAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+[")));
+            QObject::connect(backAct, &QAction::triggered, &controller, [&controller]() {
+                if (controller.session() != nullptr && controller.session()->canGoBack()) {
+                    controller.session()->goBack();
+                }
+            });
         }
     }
 

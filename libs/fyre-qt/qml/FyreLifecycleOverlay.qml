@@ -13,6 +13,27 @@ Item {
                                         : ({ active: false })
     readonly property bool isOpen: Boolean(templateData && templateData.active)
     readonly property bool isReplacePresentation: templateData && String(templateData.presentation || "") === "replace"
+    readonly property var templateRoot: (templateData && templateData.root) ? templateData.root : null
+
+    function treeHasAction(node, actionName) {
+        if (!node) return false
+        if (node.attrs && node.attrs.action) {
+            var act = String(node.attrs.action).trim().toLowerCase()
+            if (act === actionName) return true
+        }
+        var kids = node.children
+        if (kids && kids.length) {
+            for (var i = 0; i < kids.length; ++i) {
+                if (treeHasAction(kids[i], actionName)) return true
+            }
+        }
+        return false
+    }
+
+    readonly property bool templateHasRetry: treeHasAction(templateRoot, "retry") || treeHasAction(templateRoot, "reload")
+    readonly property bool templateHasExit: treeHasAction(templateRoot, "back") || treeHasAction(templateRoot, "dismiss")
+    readonly property bool showDismissButton: !templateHasExit
+    readonly property bool showRetryButton: !templateHasRetry
 
     visible: isOpen
     z: 90
@@ -116,14 +137,13 @@ Item {
                     session: lifecycleRoot.session
                     theme: lifecycleRoot.theme
                     nodeId: 0
-                    staticNodeData: lifecycleRoot.templateData && lifecycleRoot.templateData.root
-                                    ? lifecycleRoot.templateData.root
-                                    : ({})
+                    staticNodeData: lifecycleRoot.templateRoot ? lifecycleRoot.templateRoot : ({})
                     parentOrientation: "vertical"
                 }
             }
 
             RowLayout {
+                visible: lifecycleRoot.showDismissButton || lifecycleRoot.showRetryButton
                 Layout.fillWidth: true
                 Layout.topMargin: 4
                 spacing: 10
@@ -132,6 +152,7 @@ Item {
 
                 Button {
                     id: dismissBtn
+                    visible: lifecycleRoot.showDismissButton
                     text: "Dismiss"
                     onClicked: lifecycleRoot.session.triggerLifecycleAction("dismiss")
                     leftPadding: 14
@@ -156,6 +177,7 @@ Item {
 
                 Button {
                     id: retryBtn
+                    visible: lifecycleRoot.showRetryButton
                     text: "Retry Connection"
                     onClicked: lifecycleRoot.session.triggerLifecycleAction("retry")
                     leftPadding: 16

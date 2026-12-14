@@ -6,7 +6,10 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPointer>
 #include <QUrl>
+
+#include <algorithm>
 
 namespace fyre::qt {
 
@@ -24,13 +27,51 @@ QString toWireString(AsyncImagePhase phase) {
     return QStringLiteral("empty");
 }
 
+void FyreImageLoader::CacheState::evictToBudgetLocked(std::size_t limitEntries, std::size_t limitBytes) {
+    while (!lru.empty() && (lru.size() > limitEntries || currentBytes > limitBytes)) {
+        const auto& oldest = lru.back();
+        currentBytes = (currentBytes >= oldest.second.bytes) ? (currentBytes - oldest.second.bytes) : 0;
+        index.erase(oldest.first);
+        lru.pop_back();
+    }
+}
+
+void FyreImageLoader::CacheState::insertLocked(const std::string& key, QImage img) {
+    const std::size_t byteSize = static_cast<std::size_t>(std::max<qsizetype>(0, img.sizeInBytes()));
+    if (const auto it = index.find(key); it != index.end()) {
+        currentBytes = (currentBytes >= it->second->second.bytes)
+            ? (currentBytes - it->second->second.bytes)
+            : 0;
+        it->second->second = CacheItem{std::move(img), byteSize};
+        currentBytes += byteSize;
+        lru.splice(lru.begin(), lru, it->second);
+    } else {
+        lru.emplace_front(key, CacheItem{std::move(img), byteSize});
+        index.emplace(key, lru.begin());
+        currentBytes += byteSize;
+    }
+    evictToBudgetLocked(maxEntries, maxBytes);
+}
+
+QImage FyreImageLoader::CacheState::lookup(const QString& url) const {
+    QMutexLocker locker(&mutex);
+    const auto it = index.find(url.trimmed().toStdString());
+    if (it == index.end()) {
+        return {};
+    }
+    lru.splice(lru.begin(), lru, it->second);
+    return it->second->second.image;
+}
+
 FyreImageLoader::FyreImageLoader(
     std::size_t maxEntries,
     std::size_t maxBytes,
     QObject* parent)
     : QObject(parent)
-    , m_maxEntries(std::max<std::size_t>(1, maxEntries))
-    , m_maxBytes(std::max<std::size_t>(4096, maxBytes)) {}
+    , m_state(std::make_shared<CacheState>()) {
+    m_state->maxEntries = std::max<std::size_t>(1, maxEntries);
+    m_state->maxBytes = std::max<std::size_t>(4096, maxBytes);
+}
 
 FyreImageLoader& FyreImageLoader::shared() {
     static FyreImageLoader instance;
@@ -38,41 +79,15 @@ FyreImageLoader& FyreImageLoader::shared() {
 }
 
 void FyreImageLoader::setRemoteFetcher(RemoteFetcher fetcher) {
-    QMutexLocker locker(&m_mutex);
+    QMutexLocker locker(&m_state->mutex);
     m_customFetcher = std::move(fetcher);
 }
 
 void FyreImageLoader::setLimits(std::size_t maxEntries, std::size_t maxBytes) {
-    QMutexLocker locker(&m_mutex);
-    m_maxEntries = std::max<std::size_t>(1, maxEntries);
-    m_maxBytes = std::max<std::size_t>(4096, maxBytes);
-    evictToBudgetLocked(m_maxEntries, m_maxBytes);
-}
-
-void FyreImageLoader::evictToBudgetLocked(std::size_t maxEntries, std::size_t maxBytes) {
-    while (!m_lru.empty() && (m_lru.size() > maxEntries || m_currentBytes > maxBytes)) {
-        const auto& oldest = m_lru.back();
-        m_currentBytes = (m_currentBytes >= oldest.second.bytes) ? (m_currentBytes - oldest.second.bytes) : 0;
-        m_index.erase(oldest.first);
-        m_lru.pop_back();
-    }
-}
-
-void FyreImageLoader::insertIntoLruLocked(const std::string& key, QImage img) {
-    const std::size_t byteSize = static_cast<std::size_t>(std::max<qsizetype>(0, img.sizeInBytes()));
-    if (const auto it = m_index.find(key); it != m_index.end()) {
-        m_currentBytes = (m_currentBytes >= it->second->second.bytes)
-            ? (m_currentBytes - it->second->second.bytes)
-            : 0;
-        it->second->second = CacheItem{std::move(img), byteSize};
-        m_currentBytes += byteSize;
-        m_lru.splice(m_lru.begin(), m_lru, it->second);
-    } else {
-        m_lru.emplace_front(key, CacheItem{std::move(img), byteSize});
-        m_index.emplace(key, m_lru.begin());
-        m_currentBytes += byteSize;
-    }
-    evictToBudgetLocked(m_maxEntries, m_maxBytes);
+    QMutexLocker locker(&m_state->mutex);
+    m_state->maxEntries = std::max<std::size_t>(1, maxEntries);
+    m_state->maxBytes = std::max<std::size_t>(4096, maxBytes);
+    m_state->evictToBudgetLocked(m_state->maxEntries, m_state->maxBytes);
 }
 
 void FyreImageLoader::requestLoad(const QString& url) {
@@ -83,18 +98,18 @@ void FyreImageLoader::requestLoad(const QString& url) {
     const std::string key = trimmed.toStdString();
 
     {
-        QMutexLocker locker(&m_mutex);
-        if (const auto it = m_index.find(key); it != m_index.end()) {
-            ++m_hits;
-            m_lru.splice(m_lru.begin(), m_lru, it->second);
-            m_phases.insert(trimmed, AsyncImagePhase::Success);
-            m_errors.remove(trimmed);
+        QMutexLocker locker(&m_state->mutex);
+        if (const auto it = m_state->index.find(key); it != m_state->index.end()) {
+            ++m_state->hits;
+            m_state->lru.splice(m_state->lru.begin(), m_state->lru, it->second);
+            m_state->phases.insert(trimmed, AsyncImagePhase::Success);
+            m_state->errors.remove(trimmed);
             return;
         }
-        if (m_phases.value(trimmed, AsyncImagePhase::Empty) == AsyncImagePhase::Loading) {
+        if (m_state->phases.value(trimmed, AsyncImagePhase::Empty) == AsyncImagePhase::Loading) {
             return;
         }
-        ++m_misses;
+        ++m_state->misses;
     }
 
     // Handle local procedural image://fyre/* synchronously
@@ -103,72 +118,94 @@ void FyreImageLoader::requestLoad(const QString& url) {
         QImage img = FyreProceduralImageProvider::generateProceduralImage(name);
         if (!img.isNull()) {
             {
-                QMutexLocker locker(&m_mutex);
-                insertIntoLruLocked(key, std::move(img));
-                m_phases.insert(trimmed, AsyncImagePhase::Success);
-                m_errors.remove(trimmed);
+                QMutexLocker locker(&m_state->mutex);
+                m_state->insertLocked(key, std::move(img));
+                m_state->phases.insert(trimmed, AsyncImagePhase::Success);
+                m_state->errors.remove(trimmed);
             }
             emit imagePhaseChanged(trimmed, QStringLiteral("success"));
         } else {
             {
-                QMutexLocker locker(&m_mutex);
-                m_phases.insert(trimmed, AsyncImagePhase::Failure);
-                m_errors.insert(trimmed, QStringLiteral("Procedural image not found"));
+                QMutexLocker locker(&m_state->mutex);
+                m_state->phases.insert(trimmed, AsyncImagePhase::Failure);
+                m_state->errors.insert(trimmed, QStringLiteral("Procedural image not found"));
             }
             emit imagePhaseChanged(trimmed, QStringLiteral("failure"));
         }
         return;
     }
 
-    // Handle data:image/*;base64,... synchronously
+    // Handle data:image/*;base64,... synchronously with size cap
     if (trimmed.startsWith(QLatin1StringView("data:"), Qt::CaseInsensitive)) {
         const qsizetype idx = trimmed.indexOf(QLatin1StringView(";base64,"), 0, Qt::CaseInsensitive);
         QImage img;
+        bool tooLarge = false;
         if (idx > 0) {
-            img.loadFromData(QByteArray::fromBase64(trimmed.mid(idx + 8).toLatin1()));
+            const QByteArray b64 = trimmed.mid(idx + 8).toLatin1();
+            if (static_cast<qint64>(b64.size()) > (kMaxDownloadBytes / 3) * 4 + 16) {
+                tooLarge = true;
+            } else {
+                const QByteArray raw = QByteArray::fromBase64(b64);
+                if (static_cast<qint64>(raw.size()) <= kMaxDownloadBytes) {
+                    img.loadFromData(raw);
+                } else {
+                    tooLarge = true;
+                }
+            }
         }
         if (!img.isNull()) {
             {
-                QMutexLocker locker(&m_mutex);
-                insertIntoLruLocked(key, std::move(img));
-                m_phases.insert(trimmed, AsyncImagePhase::Success);
-                m_errors.remove(trimmed);
+                QMutexLocker locker(&m_state->mutex);
+                m_state->insertLocked(key, std::move(img));
+                m_state->phases.insert(trimmed, AsyncImagePhase::Success);
+                m_state->errors.remove(trimmed);
             }
             emit imagePhaseChanged(trimmed, QStringLiteral("success"));
         } else {
             {
-                QMutexLocker locker(&m_mutex);
-                m_phases.insert(trimmed, AsyncImagePhase::Failure);
-                m_errors.insert(trimmed, QStringLiteral("Invalid data URI image"));
+                QMutexLocker locker(&m_state->mutex);
+                m_state->phases.insert(trimmed, AsyncImagePhase::Failure);
+                m_state->errors.insert(
+                    trimmed,
+                    tooLarge ? QStringLiteral("Data URI image exceeds size limit")
+                             : QStringLiteral("Invalid data URI image"));
             }
             emit imagePhaseChanged(trimmed, QStringLiteral("failure"));
         }
         return;
     }
 
-    // Handle local qrc:/ or file paths
-    if (trimmed.startsWith(QLatin1StringView("qrc:/")) || trimmed.startsWith(QLatin1StringView(":/"))
-        || trimmed.startsWith(QLatin1StringView("file://"))) {
+    // Explicitly block file:// URLs for security parity with FyreStore and LocalVssParser
+    if (trimmed.startsWith(QLatin1StringView("file://"), Qt::CaseInsensitive)) {
+        {
+            QMutexLocker locker(&m_state->mutex);
+            m_state->phases.insert(trimmed, AsyncImagePhase::Failure);
+            m_state->errors.insert(trimmed, QStringLiteral("Blocked unsafe file:// image URL"));
+        }
+        emit imagePhaseChanged(trimmed, QStringLiteral("failure"));
+        return;
+    }
+
+    // Handle bundled Qt resource paths (qrc:/ or :/)
+    if (trimmed.startsWith(QLatin1StringView("qrc:/")) || trimmed.startsWith(QLatin1StringView(":/"))) {
         QString localPath = trimmed;
         if (localPath.startsWith(QLatin1StringView("qrc:/"))) {
             localPath = localPath.mid(3);
-        } else if (localPath.startsWith(QLatin1StringView("file://"))) {
-            localPath = QUrl(localPath).toLocalFile();
         }
         QImage img(localPath);
         if (!img.isNull()) {
             {
-                QMutexLocker locker(&m_mutex);
-                insertIntoLruLocked(key, std::move(img));
-                m_phases.insert(trimmed, AsyncImagePhase::Success);
-                m_errors.remove(trimmed);
+                QMutexLocker locker(&m_state->mutex);
+                m_state->insertLocked(key, std::move(img));
+                m_state->phases.insert(trimmed, AsyncImagePhase::Success);
+                m_state->errors.remove(trimmed);
             }
             emit imagePhaseChanged(trimmed, QStringLiteral("success"));
         } else {
             {
-                QMutexLocker locker(&m_mutex);
-                m_phases.insert(trimmed, AsyncImagePhase::Failure);
-                m_errors.insert(trimmed, QStringLiteral("Local image could not be loaded"));
+                QMutexLocker locker(&m_state->mutex);
+                m_state->phases.insert(trimmed, AsyncImagePhase::Failure);
+                m_state->errors.insert(trimmed, QStringLiteral("Resource image could not be loaded"));
             }
             emit imagePhaseChanged(trimmed, QStringLiteral("failure"));
         }
@@ -180,9 +217,9 @@ void FyreImageLoader::requestLoad(const QString& url) {
     const QString scheme = parsed.scheme().toLower();
     if (!parsed.isValid() || (scheme != QLatin1StringView("http") && scheme != QLatin1StringView("https"))) {
         {
-            QMutexLocker locker(&m_mutex);
-            m_phases.insert(trimmed, AsyncImagePhase::Failure);
-            m_errors.insert(trimmed, QStringLiteral("Unsupported or unsafe image URL scheme"));
+            QMutexLocker locker(&m_state->mutex);
+            m_state->phases.insert(trimmed, AsyncImagePhase::Failure);
+            m_state->errors.insert(trimmed, QStringLiteral("Unsupported or unsafe image URL scheme"));
         }
         emit imagePhaseChanged(trimmed, QStringLiteral("failure"));
         return;
@@ -190,39 +227,55 @@ void FyreImageLoader::requestLoad(const QString& url) {
 
     RemoteFetcher customFetcher;
     {
-        QMutexLocker locker(&m_mutex);
-        m_phases.insert(trimmed, AsyncImagePhase::Loading);
+        QMutexLocker locker(&m_state->mutex);
+        m_state->phases.insert(trimmed, AsyncImagePhase::Loading);
         customFetcher = m_customFetcher;
     }
     emit imagePhaseChanged(trimmed, QStringLiteral("loading"));
 
-    auto onDone = [this, trimmed, key](const QByteArray& bytes, const QString& err) {
+    QPointer<FyreImageLoader> self(this);
+    std::weak_ptr<CacheState> weakState = m_state;
+
+    auto onDone = [self, weakState, trimmed, key](const QByteArray& bytes, const QString& err) {
+        auto state = weakState.lock();
+        if (!self || !state) {
+            return;
+        }
         if (!err.isEmpty() || bytes.isEmpty()) {
             {
-                QMutexLocker locker(&m_mutex);
-                m_phases.insert(trimmed, AsyncImagePhase::Failure);
-                m_errors.insert(trimmed, err.isEmpty() ? QStringLiteral("Empty image response") : err);
+                QMutexLocker locker(&state->mutex);
+                state->phases.insert(trimmed, AsyncImagePhase::Failure);
+                state->errors.insert(trimmed, err.isEmpty() ? QStringLiteral("Empty image response") : err);
             }
-            emit imagePhaseChanged(trimmed, QStringLiteral("failure"));
+            emit self->imagePhaseChanged(trimmed, QStringLiteral("failure"));
+            return;
+        }
+        if (static_cast<qint64>(bytes.size()) > kMaxDownloadBytes) {
+            {
+                QMutexLocker locker(&state->mutex);
+                state->phases.insert(trimmed, AsyncImagePhase::Failure);
+                state->errors.insert(trimmed, QStringLiteral("Remote image exceeds 16 MiB size cap"));
+            }
+            emit self->imagePhaseChanged(trimmed, QStringLiteral("failure"));
             return;
         }
         QImage img;
         if (!img.loadFromData(bytes) || img.isNull()) {
             {
-                QMutexLocker locker(&m_mutex);
-                m_phases.insert(trimmed, AsyncImagePhase::Failure);
-                m_errors.insert(trimmed, QStringLiteral("Failed to decode image bytes"));
+                QMutexLocker locker(&state->mutex);
+                state->phases.insert(trimmed, AsyncImagePhase::Failure);
+                state->errors.insert(trimmed, QStringLiteral("Failed to decode image bytes"));
             }
-            emit imagePhaseChanged(trimmed, QStringLiteral("failure"));
+            emit self->imagePhaseChanged(trimmed, QStringLiteral("failure"));
             return;
         }
         {
-            QMutexLocker locker(&m_mutex);
-            insertIntoLruLocked(key, std::move(img));
-            m_phases.insert(trimmed, AsyncImagePhase::Success);
-            m_errors.remove(trimmed);
+            QMutexLocker locker(&state->mutex);
+            state->insertLocked(key, std::move(img));
+            state->phases.insert(trimmed, AsyncImagePhase::Success);
+            state->errors.remove(trimmed);
         }
-        emit imagePhaseChanged(trimmed, QStringLiteral("success"));
+        emit self->imagePhaseChanged(trimmed, QStringLiteral("success"));
     };
 
     if (customFetcher) {
@@ -234,26 +287,38 @@ void FyreImageLoader::requestLoad(const QString& url) {
         m_nam = new QNetworkAccessManager(this);
     }
     QNetworkRequest req(parsed);
+    req.setTransferTimeout(kTransferTimeoutMs);
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
     QNetworkReply* reply = m_nam->get(req);
-    connect(reply, &QNetworkReply::finished, this, [reply, onDone = std::move(onDone)]() mutable {
+    auto oversized = std::make_shared<bool>(false);
+    connect(reply, &QNetworkReply::downloadProgress, this, [reply, oversized](qint64 received, qint64 total) {
+        if (received > kMaxDownloadBytes || (total > 0 && total > kMaxDownloadBytes)) {
+            *oversized = true;
+            reply->abort();
+        }
+    });
+    connect(reply, &QNetworkReply::finished, this, [reply, oversized, onDone = std::move(onDone)]() mutable {
         reply->deleteLater();
+        if (*oversized) {
+            onDone({}, QStringLiteral("Remote image exceeds 16 MiB size cap"));
+            return;
+        }
         if (reply->error() != QNetworkReply::NoError) {
             onDone({}, reply->errorString());
             return;
         }
-        onDone(reply->readAll(), {});
+        onDone(reply->read(kMaxDownloadBytes + 1), {});
     });
 }
 
 QString FyreImageLoader::phaseForUrl(const QString& url) const {
-    QMutexLocker locker(&m_mutex);
-    return toWireString(m_phases.value(url.trimmed(), AsyncImagePhase::Empty));
+    QMutexLocker locker(&m_state->mutex);
+    return toWireString(m_state->phases.value(url.trimmed(), AsyncImagePhase::Empty));
 }
 
 QString FyreImageLoader::errorForUrl(const QString& url) const {
-    QMutexLocker locker(&m_mutex);
-    return m_errors.value(url.trimmed());
+    QMutexLocker locker(&m_state->mutex);
+    return m_state->errors.value(url.trimmed());
 }
 
 QString FyreImageLoader::resolvedImageSource(const QString& url) const {
@@ -268,68 +333,75 @@ QString FyreImageLoader::resolvedImageSource(const QString& url) const {
 }
 
 QImage FyreImageLoader::cachedImage(const QString& url) const {
-    QMutexLocker locker(&m_mutex);
-    const auto it = m_index.find(url.trimmed().toStdString());
-    if (it == m_index.end()) {
-        return {};
-    }
-    m_lru.splice(m_lru.begin(), m_lru, it->second);
-    return it->second->second.image;
+    return m_state->lookup(url);
 }
 
 std::size_t FyreImageLoader::entryCount() const {
-    QMutexLocker locker(&m_mutex);
-    return m_lru.size();
+    QMutexLocker locker(&m_state->mutex);
+    return m_state->lru.size();
 }
 
 std::size_t FyreImageLoader::totalCachedBytes() const {
-    QMutexLocker locker(&m_mutex);
-    return m_currentBytes;
+    QMutexLocker locker(&m_state->mutex);
+    return m_state->currentBytes;
 }
 
 quint64 FyreImageLoader::cacheHits() const {
-    QMutexLocker locker(&m_mutex);
-    return m_hits;
+    QMutexLocker locker(&m_state->mutex);
+    return m_state->hits;
 }
 
 quint64 FyreImageLoader::cacheMisses() const {
-    QMutexLocker locker(&m_mutex);
-    return m_misses;
+    QMutexLocker locker(&m_state->mutex);
+    return m_state->misses;
 }
 
 void FyreImageLoader::shrinkIfNeeded(bool aggressive) {
-    QMutexLocker locker(&m_mutex);
+    QMutexLocker locker(&m_state->mutex);
     if (aggressive) {
-        m_lru.clear();
-        m_index.clear();
-        m_currentBytes = 0;
+        m_state->lru.clear();
+        m_state->index.clear();
+        m_state->currentBytes = 0;
         return;
     }
-    evictToBudgetLocked(std::max<std::size_t>(1, m_maxEntries / 2), m_maxBytes / 2);
+    m_state->evictToBudgetLocked(
+        std::max<std::size_t>(1, m_state->maxEntries / 2),
+        m_state->maxBytes / 2);
 }
 
 void FyreImageLoader::clear() {
-    QMutexLocker locker(&m_mutex);
-    m_lru.clear();
-    m_index.clear();
-    m_phases.clear();
-    m_errors.clear();
-    m_currentBytes = 0;
-    m_hits = 0;
-    m_misses = 0;
+    QMutexLocker locker(&m_state->mutex);
+    m_state->lru.clear();
+    m_state->index.clear();
+    m_state->phases.clear();
+    m_state->errors.clear();
+    m_state->currentBytes = 0;
+    m_state->hits = 0;
+    m_state->misses = 0;
 }
 
 FyreAsyncImageProvider::FyreAsyncImageProvider(FyreImageLoader* loader)
     : QQuickImageProvider(QQuickImageProvider::Image)
-    , m_loader(loader) {}
+    , m_cacheState(loader != nullptr ? loader->weakCacheState() : FyreImageLoader::shared().weakCacheState())
+    , m_useSharedFallback(loader == nullptr) {}
 
 QImage FyreAsyncImageProvider::requestImage(
     const QString& id,
     QSize* size,
     const QSize& requestedSize) {
-    FyreImageLoader* loader = m_loader != nullptr ? m_loader : &FyreImageLoader::shared();
+    auto state = m_cacheState.lock();
+    if (!state && m_useSharedFallback) {
+        state = FyreImageLoader::shared().weakCacheState().lock();
+    }
+    if (!state) {
+        if (size != nullptr) {
+            *size = QSize();
+        }
+        return {};
+    }
+
     const QString decodedUrl = QUrl::fromPercentEncoding(id.toUtf8());
-    QImage img = loader->cachedImage(decodedUrl);
+    QImage img = state->lookup(decodedUrl);
     if (!img.isNull() && requestedSize.isValid() && requestedSize.width() > 0 && requestedSize.height() > 0) {
         img = img.scaled(requestedSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
     }
